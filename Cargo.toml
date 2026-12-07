@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/rd-core", "crates/rd-net", "crates/rd-win", "crates/rd-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[profile.release]
+# 远控的接收端每帧都要跑缩放/上传循环，跨 crate 内联有实际收益（哪怕是几十分之一毫秒）
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+opt-level = 3
+
+# 只在本地调试用：不做优化、保留符号
+[profile.dev]
+opt-level = 1

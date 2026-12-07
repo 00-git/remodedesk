@@ -1,0 +1,17 @@
+[package]
+name = "rd-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rd"
+path = "src/main.rs"
+
+[dependencies]
+openh264 = "0.9.10"
+png = "0.18.1"
+rd-core = { path = "../rd-core" }
+rd-net = { path = "../rd-net" }
+rd-win = { path = "../rd-win" }

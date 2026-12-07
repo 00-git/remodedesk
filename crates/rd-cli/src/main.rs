@@ -1,0 +1,1087 @@
+//! `rd`：开发期自检入口。先有测量，再有功能。
+
+mod punch;
+
+use rd_core::proto::{Header, MsgKind, VERSION};
+use rd_core::traits::Capturer;
+use rd_win::WindowsCapturer;
+
+fn main() -> std::process::ExitCode {
+    let arg = std::env::args().nth(1).unwrap_or_else(|| "probe".to_string());
+    match arg.as_str() {
+        "probe" => {
+            probe();
+            std::process::ExitCode::SUCCESS
+        }
+        "send" => {
+            let peer = std::env::args()
+                .nth(2)
+                .unwrap_or_else(|| "127.0.0.1:9000".to_string());
+            // 默认不限帧数：远程桌面发送端不应该自己停下（之前默认 300 帧≈10 秒就退出，
+            // 客户端比它晚启动就会看到永久黑屏）
+            let frames = std::env::args()
+                .nth(3)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(u64::MAX);
+            let kbps = std::env::args()
+                .nth(4)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(12_000);
+            let keyint = std::env::args()
+                .nth(5)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(300);
+            match send(&peer, frames, kbps, keyint) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("send failed: {e}");
+                    std::process::ExitCode::from(1)
+                }
+            }
+        }
+        "decode" => {
+            let path = std::env::args().nth(2).unwrap_or_default();
+            match decode_file(&path) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("decode failed: {e}");
+                    std::process::ExitCode::from(1)
+                }
+            }
+        }
+        "display" => {
+            let sub = std::env::args().nth(2).unwrap_or_else(|| "show".to_string());
+            match display(&sub, std::env::args().nth(3)) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("display failed: {e}");
+                    std::process::ExitCode::from(1)
+                }
+            }
+        }
+        "encoders" => {
+            let list = rd_win::mfenc::list_encoders();
+            if list.is_empty() {
+                println!("(没枚举到任何 H.264 编码器 MFT)");
+            }
+            for (kind, name) in list {
+                println!("{kind:<9}{name}");
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        "bench-enc" => {
+            // 合成渐变帧，测 MF 硬件编码器的吞吐
+            let (w, h) = (1920usize, 1080usize);
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 3;
+                    rgb[i] = (x % 256) as u8;
+                    rgb[i + 1] = (y % 256) as u8;
+                    rgb[i + 2] = 128;
+                }
+            }
+            let n = 120u32;
+            match rd_win::mfenc::MfEncoder::new(w, h, 60, 12_000_000) {
+                Ok(mut enc) => {
+                    let t0 = std::time::Instant::now();
+                    let mut bytes = 0usize;
+                    let mut worst = 0.0f64;
+                    for i in 0..n {
+                        let ft = std::time::Instant::now();
+                        match enc.encode(&rgb, i == 0) {
+                            Ok(out) => {
+                                for p in out {
+                                    bytes += p.len();
+                                }
+                            }
+                            Err(e) => {
+                                println!("编码失败 @{i}: {e}");
+                                break;
+                            }
+                        }
+                        worst = worst.max(ft.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    let dt = t0.elapsed().as_secs_f64();
+                    println!(
+                        "MF hardware : {:.2} ms/frame  {:.1} fps  {:.1} Mbps  worst {:.1} ms",
+                        dt * 1000.0 / n as f64,
+                        n as f64 / dt,
+                        bytes as f64 * 8.0 / dt / 1e6,
+                        worst
+                    );
+                }
+                Err(e) => println!("MF 打开失败: {e}"),
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        "bench-enc2" => {
+            let (w, h) = (1920u32, 1080u32);
+            println!("合成运动画面 {w}x{h}，跑 300 帧…");
+            let use_nv12 = std::env::args().nth(2).is_some();
+            println!("输入格式: {}", if use_nv12 { "NV12（GPU 转换）" } else { "ARGB" });
+            match rd_win::benchenc::run(w, h, 300, 12_000, use_nv12) {
+                Ok((avg, p50, p95, bytes)) => {
+                    println!(
+                        "encode: avg {avg:.2}ms  p50 {p50:.2}ms  p95 {p95:.2}ms  {:.1} KB/frame",
+                        bytes / 1024.0
+                    );
+                }
+                Err(e) => println!("bench failed: {e}"),
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        "punch" => {
+            let port: u16 = std::env::args()
+                .nth(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(9900);
+            let peer_arg = std::env::args().nth(3).unwrap_or_default();
+            println!("=== 打洞 ===");
+            let (sock, public, local) = match punch::prepare(port) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("准备失败: {e}");
+                    return std::process::ExitCode::from(1);
+                }
+            };
+            println!();
+            println!("把你的公网地址发给对方：");
+            println!("  {public}");
+            println!("（同局域网时也可以用内网地址 {local}）");
+            println!();
+            let candidates = if peer_arg.is_empty() {
+                println!("粘贴对方的公网地址（ip:port），回车开始：");
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).ok();
+                punch::parse_candidates(line.trim())
+            } else {
+                punch::parse_candidates(&peer_arg)
+            };
+            if candidates.is_empty() {
+                eprintln!("没有解析到有效的对方地址");
+                return std::process::ExitCode::from(1);
+            }
+            println!("向 {} 个候选地址打洞，最多等 15 秒…", candidates.len());
+            match punch::punch(&sock, &candidates, std::time::Duration::from_secs(15)) {
+                Ok(r) => {
+                    println!();
+                    println!("打洞成功！");
+                    println!("  对方地址: {}", r.peer);
+                    println!("  之后用这个地址连：rd send {}", r.peer);
+                }
+                Err(e) => {
+                    eprintln!("打洞失败: {e}");
+                    return std::process::ExitCode::from(1);
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        "drivers" => {
+            println!("=== 第三方驱动状态 ===");
+            println!("（本项目不自研驱动：自研需要代码签名证书，个人拿不到）");
+            println!();
+            for d in rd_win::drivers::detect_all() {
+                let mark = if d.found { "OK  " } else { "缺失" };
+                println!("[{mark}] {} ({})", d.name, d.kind);
+                println!("       {}", d.detail);
+                if !d.found {
+                    println!("       安装: {}", d.url);
+                }
+            }
+            println!();
+            println!("装好虚拟显示器后，用 rd displays 看它有没有出现。");
+            std::process::ExitCode::SUCCESS
+        }
+        "play" => {
+            let port = std::env::args()
+                .nth(2)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(9000);
+            match play(port) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("play failed: {e}");
+                    std::process::ExitCode::from(1)
+                }
+            }
+        }
+        "recv" => {
+            let port = std::env::args()
+                .nth(2)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(9000);
+            let path = std::env::args()
+                .nth(3)
+                .unwrap_or_else(|| "recv.h264".to_string());
+            let frames = std::env::args()
+                .nth(4)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(300);
+            match recv(port, &path, frames) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("recv failed: {e}");
+                    std::process::ExitCode::from(1)
+                }
+            }
+        }
+        "encode" => {
+            let path = std::env::args()
+                .nth(2)
+                .unwrap_or_else(|| "out.h264".to_string());
+            let frames = std::env::args()
+                .nth(3)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(120);
+            let kbps = std::env::args()
+                .nth(4)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(12_000);
+            match encode(&path, frames, kbps) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("encode failed: {e}");
+                    std::process::ExitCode::from(1)
+                }
+            }
+        }
+        "shot" => {
+            let path = std::env::args()
+                .nth(2)
+                .unwrap_or_else(|| "shot.png".to_string());
+            match shot(&path) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("shot failed: {e}");
+                    std::process::ExitCode::from(1)
+                }
+            }
+        }
+        "capture" => {
+            let frames = std::env::args()
+                .nth(2)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(120);
+            match capture(frames) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("capture failed: {e}");
+                    std::process::ExitCode::from(1)
+                }
+            }
+        }
+        "displays" => match displays() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("displays failed: {e}");
+                std::process::ExitCode::from(1)
+            }
+        },
+        "selftest" => {
+            if self_test() {
+                println!("selftest: OK");
+                std::process::ExitCode::SUCCESS
+            } else {
+                eprintln!("selftest: FAIL");
+                std::process::ExitCode::from(1)
+            }
+        }
+        other => {
+            eprintln!("unknown command: {other}");
+            eprintln!("usage: rd [probe|selftest]");
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+
+fn probe() {
+    println!("remodedesk {}", env!("CARGO_PKG_VERSION"));
+    println!("  proto      v{VERSION}");
+    println!("  platform   {}", rd_win::platform_name());
+    println!("  arch       {}", std::env::consts::ARCH);
+    let caps = WindowsCapturer::new().capabilities();
+    println!("  caps       {}", caps.summary());
+}
+
+fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn std::error::Error>> {
+    use std::net::ToSocketAddrs;
+
+    let addr = peer
+        .to_socket_addrs()?
+        .next()
+        .ok_or("地址解析失败")?;
+
+    let _ = rd_win::power::keep_awake();
+    let mut opened = None;
+    for attempt in 1..=8 {
+        match rd_win::dxgi::Duplicator::open_default() {
+            Ok(x) => {
+                opened = Some(x);
+                break;
+            }
+            Err(e) => {
+                if attempt == 1 {
+                    println!("  capture 打不开（{e}），尝试唤醒显示器");
+                }
+                rd_win::power::wake_display();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+    }
+    let mut d = opened.ok_or("采集失败：被控端屏幕关闭或已锁屏，读不到桌面")?;
+    let _ = d.with_frame(200, |_tex| Ok(()))?;
+    // 静止桌面不发新帧会导致客户端黑屏，主动让桌面重绘一次
+    rd_win::power::force_redraw();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut enc = rd_win::nvenc::NvencEncoder::open(
+        d.device_ptr(),
+        d.width,
+        d.height,
+        60,
+        kbps * 1000,
+        rd_win::nvenc::Codec::H264,
+        keyint as u32,
+    )
+    .ok();
+    // 没有 NVENC（Intel/AMD 机器）就退到软件编码：能看见画面，但帧率和画质都会明显下降
+    let mut soft = if enc.is_none() {
+        println!("  NVENC 不可用，回退软件编码");
+        Some(rd_win::softenc::SoftEncoder::new(
+            d.width as usize,
+            d.height as usize,
+        )?)
+    } else {
+        None
+    };
+    let mut net = rd_net::UdpSender::connect(addr)?;
+
+    println!(
+        "sending {} -> {} ({}x{}, {} kbps)",
+        d.output_name, addr, d.width, d.height, kbps
+    );
+
+    let started = std::time::Instant::now();
+    let mut n = 0u64;
+    let mut bytes = 0u64;
+    let mut packets = 0u64;
+    let mut keyframes = 0u64;
+    let mut last_len = 0u64;
+    let mut last_key = false;
+
+    let mut force_key = false;
+    let mut inputs = 0u64;
+    let mut last_frame_at = std::time::Instant::now();
+    let mut pending_key = false;
+    let mut enc_sum = 0f64;
+    let mut enc_n = 0u64;
+
+    // 发送端限速：软编 30fps、硬编 60fps。
+    // 不限速时接收端（解码+缩放约 19ms/帧）追不上发送端，延迟会一路累积到几百毫秒。
+    // 接收端单帧约 18.6ms（上限 53fps），发送端给 30fps 才有余量。
+    // 之前硬编给 60fps，接收端每秒差 7 帧，14 秒就积压出 1.7 秒延迟。
+    let fps_cap = 60u64;
+    // 实际节奏由接收端反馈决定（初始 60，收到反馈后按对方处理能力调整）
+    let mut target_fps = fps_cap;
+    let frame_interval = std::time::Duration::from_millis(1000 / fps_cap);
+    let mut next_slot: Option<std::time::Instant> = None;
+
+    while n < frames {
+        if let Some(ctrl) = net.poll_control() {
+            if ctrl == rd_net::KEYFRAME_REQUEST {
+                force_key = true;
+            } else if ctrl.len() == 6 && ctrl.starts_with(rd_net::RATE) {
+                // 接收端反馈的目标帧率：处理不过来就降速，避免延迟无限累积
+                let want = u16::from_le_bytes([ctrl[4], ctrl[5]]);
+                target_fps = want.clamp(10, 120) as u64;
+            } else if ctrl.len() == 12 && ctrl.starts_with(rd_net::PING) {
+                // 时钟同步请求：把对端时间戳带回去
+                let t0 = u64::from_le_bytes(ctrl[4..12].try_into().unwrap_or([0; 8]));
+                let _ = net.send_pong(t0);
+            } else if let Some(ev) = rd_core::input::InputEvent::decode(&ctrl) {
+                rd_win::input::inject(&ev);
+                inputs += 1;
+            }
+        }
+        let use_key = force_key || (keyint > 0 && n % keyint == 0);
+        force_key = false;
+
+        // 先拿到一帧编码结果，再统一发送（NVENC 走纹理，软编走 CPU 抓帧）
+        let mut payload: Option<(Vec<u8>, bool, u64)> = None;
+        if let Some(e) = enc.as_mut() {
+            let got = d.with_frame(16, |tex| {
+                let at = rd_net::now_us();
+                let t_enc = std::time::Instant::now();
+                let f = e.encode(tex, use_key)?;
+                let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+                enc_sum += enc_ms;
+                enc_n += 1;
+                if enc_n % 60 == 0 {
+                    println!("  encode avg {:.2}ms (n={enc_n})", enc_sum / enc_n as f64);
+                }
+                payload = Some((f.data, f.keyframe, at));
+                Ok(())
+            })?;
+            if !got {
+                // 客户端刚连上会请求关键帧（force_key）。此时如果桌面是静止的，
+                // DXGI 不给新帧，只能干等——所以这里立刻逼一次重绘，把首帧时间从
+                // "等 1 秒停顿检测" 压到几十毫秒。
+                if pending_key {
+                    rd_win::power::force_redraw();
+                    pending_key = false;
+                    continue;
+                }
+                // 长时间拿不到帧，多半是显示器息屏了：DXGI 在输出关闭时不产生帧，
+                // 客户端就会一直黑屏。注入一次输入把显示器唤醒，再请求重绘。
+                if last_frame_at.elapsed().as_millis() > 1000 {
+                    rd_win::power::wake_display();
+                    rd_win::power::force_redraw();
+                    last_frame_at = std::time::Instant::now();
+                }
+                continue;
+            }
+            last_frame_at = std::time::Instant::now();
+        } else if let Some(s) = soft.as_mut() {
+            let at = rd_net::now_us();
+            match d.grab(16)? {
+                Some(cf) => {
+                    let data = s.encode_bgra(&cf.bgra, use_key)?;
+                    payload = Some((data, use_key, at));
+                }
+                None => continue,
+            }
+        }
+
+        if let Some((data, kf, at)) = payload {
+            if n < 3 {
+                let head: Vec<String> = data.iter().take(6).map(|b| format!("{b:02x}")).collect();
+                println!("  [send] n={n} key={kf} len={} head={}", data.len(), head.join(" "));
+            }
+            let np = net
+                .send_frame_at(n as u32, kf, &data, at)
+                .map_err(|e| e.to_string())?;
+            last_len = data.len() as u64;
+            // 节流：按帧率上限排槽，保证接收端始终有余量
+            if let Some(next) = next_slot {
+                let now = std::time::Instant::now();
+                if next > now {
+                    std::thread::sleep(next - now);
+                }
+            }
+            next_slot = Some(
+                std::time::Instant::now()
+                    + std::time::Duration::from_millis(1000 / target_fps.max(10)),
+            );
+            last_key = kf;
+            packets += np as u64;
+            n += 1;
+            bytes += last_len;
+            if last_key {
+                keyframes += 1;
+            }
+        }
+    }
+
+    let secs = started.elapsed().as_secs_f64();
+    println!("frames  : {n} in {secs:.2}s ({:.1} fps)", n as f64 / secs);
+    println!("bytes   : {bytes} ({:.1} KB/frame)", bytes as f64 / n as f64 / 1024.0);
+    println!("packets : {packets} (avg {:.0} B/pkt)", net.bytes_sent as f64 / packets.max(1) as f64);
+    println!("keyframe: {keyframes}");
+    println!("inputs  : {inputs}");
+    Ok(())
+}
+
+fn decode_file(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use openh264::decoder::Decoder;
+    use openh264::formats::YUVSource;
+    let data = std::fs::read(path)?;
+    let mut dec = Decoder::new()?;
+    let (mut nals, mut some, mut none, mut err) = (0, 0, 0, 0);
+    let mut last_dim = (0, 0);
+    let mut last_rgb: Vec<u8> = Vec::new();
+    for nal in openh264::nal_units(&data) {
+        nals += 1;
+        match dec.decode(nal) {
+            Ok(Some(yuv)) => {
+                some += 1;
+                last_dim = yuv.dimensions();
+                let (w, h) = last_dim;
+                last_rgb.resize(w * h * 3, 0);
+                yuv.write_rgb8(&mut last_rgb);
+            }
+            Ok(None) => none += 1,
+            Err(_) => err += 1,
+        }
+    }
+    println!(
+        "nals={nals} some={some} none={none} err={err} last={}x{}",
+        last_dim.0, last_dim.1
+    );
+
+    // 可选：把最后一帧存成 BMP，方便肉眼确认画面（调试用）
+    if let Some(out) = std::env::args().nth(3) {
+        let (w, h) = last_dim;
+        if w > 0 && h > 0 {
+            write_bmp(&out, w, h, &last_rgb)?;
+            println!("saved {out}");
+        }
+    }
+    Ok(())
+}
+
+/// 写一个 24 位 BMP（自下而上、每行 4 字节对齐）。
+fn write_bmp(path: &str, w: usize, h: usize, rgb: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let row_raw = w * 3;
+    let pad = (4 - row_raw % 4) % 4;
+    let row = row_raw + pad;
+    let size = 54 + row * h;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    f.write_all(b"BM")?;
+    f.write_all(&(size as u32).to_le_bytes())?;
+    f.write_all(&0u32.to_le_bytes())?;
+    f.write_all(&54u32.to_le_bytes())?;
+    f.write_all(&40u32.to_le_bytes())?;
+    f.write_all(&(w as i32).to_le_bytes())?;
+    f.write_all(&(h as i32).to_le_bytes())?;
+    f.write_all(&1u16.to_le_bytes())?;
+    f.write_all(&24u16.to_le_bytes())?;
+    f.write_all(&0u32.to_le_bytes())?;
+    f.write_all(&((row * h) as u32).to_le_bytes())?;
+    f.write_all(&2835u32.to_le_bytes())?;
+    f.write_all(&2835u32.to_le_bytes())?;
+    f.write_all(&0u32.to_le_bytes())?;
+    f.write_all(&0u32.to_le_bytes())?;
+    for y in (0..h).rev() {
+        let rowdata = &rgb[y * row_raw..(y + 1) * row_raw];
+        for px in rowdata.chunks_exact(3) {
+            f.write_all(&[px[2], px[1], px[0]])?;
+        }
+        if pad > 0 {
+            f.write_all(&vec![0u8; pad])?;
+        }
+    }
+    Ok(())
+}
+
+/// 虚拟显示器的配置契约：驱动启动时读这个文件决定建什么样的显示器。
+fn display_config_path() -> std::path::PathBuf {
+    let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+    std::path::PathBuf::from(base).join("remodedesk").join("display.json")
+}
+
+fn display(sub: &str, arg: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let path = display_config_path();
+    match sub {
+        "show" => {
+            if path.exists() {
+                println!("{}", std::fs::read_to_string(&path)?);
+            } else {
+                println!("(未配置，默认 1920x1080@60)");
+            }
+        }
+        "set" => {
+            let spec = arg.ok_or("用法: rd display set 1920x1080@144")?;
+            // 解析 WxH@Hz
+            let (size, hz) = spec
+                .split_once('@')
+                .map(|(a, b)| (a.to_string(), b.parse::<u32>().unwrap_or(60)))
+                .unwrap_or((spec.clone(), 60));
+            let (w, h) = size
+                .split_once('x')
+                .map(|(a, b)| (a.parse::<u32>().unwrap_or(1920), b.parse::<u32>().unwrap_or(1080)))
+                .unwrap_or((1920, 1080));
+
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let json = format!(
+                "{{\n  \"width\": {w},\n  \"height\": {h},\n  \"refresh\": {hz}\n}}\n"
+            );
+            std::fs::write(&path, json)?;
+            println!("写入 {} → {w}x{h}@{hz}", path.display());
+            println!("驱动重新加载后生效");
+        }
+        other => return Err(format!("未知子命令: {other}（可用 set / show）").into()),
+    }
+    Ok(())
+}
+
+fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
+    let mut rx = rd_net::UdpReceiver::bind(port)?;
+    rx.set_read_timeout_ms(5)?;
+    let mut player = rd_win::player::Player::open("remodedesk — 远端桌面")?;
+
+    println!("playing udp/{port} — Esc 退出");
+    let mut synced = false;
+    let mut last_req = std::time::Instant::now();
+    let mut lat_sum = 0f64;
+    let mut lat_n = 0u64;
+    let mut lat_max = 0f64;
+    let mut dec_sum = 0f64;
+    let mut dec_max = 0f64;
+    let mut dec_n = 0u64;
+    // 窗口缩小显示时 GDI 缩放开销很大，隔帧绘制避免积压
+    player.set_paint_stride(1);
+    let mut last_stats = std::time::Instant::now();
+    let mut last_repaint = std::time::Instant::now();
+    let mut last_ping = std::time::Instant::now();
+    let mut last_rate = std::time::Instant::now();
+    let mut frames_at_last = 0u64;
+    let mut bytes_at_last = 0u64;
+    let started = std::time::Instant::now();
+    let mut prev_seq: Option<u32> = None;
+    let mut gaps = 0u64;
+    let mut n_frames = 0u64;
+
+    loop {
+        if !player.pump() {
+            break;
+        }
+
+        // 每秒刷新一次右下角统计（和 UU 的浮层对标）
+        if last_stats.elapsed().as_millis() >= 1000 {            let dt = last_stats.elapsed().as_secs_f64();
+            let df = player.frames.saturating_sub(frames_at_last) as f64;
+            let db = rx.bytes_recv.saturating_sub(bytes_at_last) as f64;
+            let fps = df / dt;
+            let mbps = db * 8.0 / dt / 1e6;
+            let net_ms = if lat_n > 0 { lat_sum / lat_n as f64 } else { 0.0 };
+            let nf = player.frames.max(1) as f64;
+            let dec_ms = (player.t_decode_us + player.t_convert_us) as f64 / nf / 1000.0;
+            let paint_ms = player.t_paint_us as f64 / nf / 1000.0;
+            let frame_ms = dec_ms + paint_ms;
+            let loss = if n_frames + gaps > 0 {
+                gaps as f64 * 100.0 / (n_frames + gaps) as f64
+            } else {
+                0.0
+            };
+            let t = started.elapsed().as_secs();
+            player.set_stats(vec![
+                format!("{:02}:{:02}:{:02}", t / 3600, (t % 3600) / 60, t % 60),
+                "UDP direct".to_string(),
+                format!("{fps:.0} fps"),
+                format!("{mbps:.1} Mbps"),
+                // 三段分开显示：网络 / 本地处理 / 合计
+                format!("net   {net_ms:.1} ms"),
+                format!("clk  {:+.1} ms", rx.clock_offset_us() as f64 / 1000.0),
+                format!("proc  {dec_ms:.1} ms"),
+                format!("paint {paint_ms:.1} ms"),
+                format!("total {:.1} ms", net_ms + frame_ms),
+                format!("{loss:.1}% loss"),
+                format!("{}P", player.height.max(1)),
+            ]);
+            last_stats = std::time::Instant::now();
+            frames_at_last = player.frames;
+            bytes_at_last = rx.bytes_recv;
+        }
+
+        // 画面静止时不产生新帧，但浮层的时间要一直走，窗口被改大小后也要重绘
+        if last_repaint.elapsed().as_millis() >= 250 {
+            player.repaint();
+            last_repaint = std::time::Instant::now();
+        }
+
+        // 每 2 秒校一次时钟，跨机延迟才可信
+        if last_ping.elapsed().as_millis() >= 2000 {
+            let _ = rx.send_ping();
+            last_ping = std::time::Instant::now();
+        }
+
+        // 每 500ms 把"我还能处理多少帧"反馈给发送端。
+        // 这是防积压的关键：处理不过来自动降速，而不是让队列越堆越深。
+        // 目标帧率按实测处理耗时反推、留 30% 余量，再叠加一个延迟兜底。
+        if last_rate.elapsed().as_millis() >= 500 {
+            let net_now = if lat_n > 0 { lat_sum / lat_n as f64 } else { 0.0 };
+            let nf = player.frames.max(1) as f64;
+            let proc_ms = (player.t_decode_us + player.t_convert_us + player.t_paint_us) as f64
+                / nf
+                / 1000.0;
+            let by_cost = if proc_ms >= 1.0 {
+                (1000.0 / (proc_ms * 1.25)).clamp(10.0, 60.0) as u16
+            } else {
+                60
+            };
+            let want = if net_now > 150.0 {
+                by_cost.min(20)
+            } else if net_now > 80.0 {
+                by_cost.min(30)
+            } else {
+                by_cost
+            };
+            let _ = rx.send_rate(want);
+            last_rate = std::time::Instant::now();
+        }
+        for ev in player.drain_input() {
+            let _ = rx.send_input(&ev);
+        }
+        if !synced && last_req.elapsed().as_millis() > 100 {
+            let _ = rx.request_keyframe();
+            last_req = std::time::Instant::now();
+        }
+        match rx.recv_frame()? {
+            Some(f) => {
+                if !synced {
+                    if !f.keyframe {
+                        continue;
+                    }
+                    synced = true;
+                    println!("  synced at seq={}", f.seq);
+                }
+                if let Some(p) = prev_seq {
+                    if f.seq > p + 1 {
+                        gaps += (f.seq - p - 1) as u64;
+                    }
+                }
+                prev_seq = Some(f.seq);
+                n_frames += 1;
+                // 传输延迟：发送端打的时间戳 → 这里收到。
+                // 两台机器的时钟不同步（实测差 1.7 秒），必须用 ping/pong 估出的
+                // 偏移修正，否则这个数字毫无意义。
+                let now = rd_net::now_us();
+                let ts_local = (f.ts_us as i64 + rx.clock_offset_us()).max(0) as u64;
+                if ts_local > 0 && now > ts_local {
+                    let ms = (now - ts_local) as f64 / 1000.0;
+                    lat_sum += ms;
+                    lat_n += 1;
+                    lat_max = lat_max.max(ms);
+                    if lat_n % 60 == 0 {
+                        println!(
+                            "  net latency avg {:.1}ms max {:.1}ms (n={lat_n})",
+                            lat_sum / lat_n as f64,
+                            lat_max
+                        );
+                    }
+                }
+                if player.frames < 3 {
+                    let head: Vec<String> = f.data.iter().take(6).map(|b| format!("{b:02x}")).collect();
+                    println!(
+                        "  [play] seq={} len={} head={}",
+                        f.seq,
+                        f.data.len(),
+                        head.join(" ")
+                    );
+                }
+                let errs_before = player.decode_errors;
+                let t0 = std::time::Instant::now();
+                player.feed(&f.data)?;
+                let dec_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                dec_sum += dec_ms;
+                if dec_ms > dec_max {
+                    dec_max = dec_ms;
+                }
+                if lat_n > 0 && lat_n % 60 == 0 && dec_n < lat_n {
+                    dec_n = lat_n;
+                    let nf = player.frames.max(1) as f64;
+                    println!(
+                        "  capture→recv {:.1}ms | decode {:.1} convert {:.1} paint {:.1} | total {:.1}ms",
+                        lat_sum / lat_n as f64,
+                        player.t_decode_us as f64 / nf / 1000.0,
+                        player.t_convert_us as f64 / nf / 1000.0,
+                        player.t_paint_us as f64 / nf / 1000.0,
+                        lat_sum / lat_n as f64
+                            + (player.t_decode_us + player.t_convert_us + player.t_paint_us) as f64
+                                / nf
+                                / 1000.0
+                    );
+                }
+                // 解析失败 = 参考帧丢了（丢包导致），立刻要一个新的 IDR，否则永远黑屏
+                if player.decode_errors > errs_before {
+                    let _ = rx.request_keyframe();
+                    println!("  -> keyframe request after decode error");
+                }
+            }
+            None => std::thread::yield_now(),
+        }
+    }
+
+    let secs = started.elapsed().as_secs_f64();
+    println!(
+        "decoded {} frames in {secs:.1}s ({:.1} fps), {}x{}",
+        player.frames,
+        player.frames as f64 / secs.max(0.001),
+        player.width,
+        player.height
+    );
+    Ok(())
+}
+
+fn recv(port: u16, path: &str, want: u64) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    let mut r = rd_net::UdpReceiver::bind(port)?;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    println!("listening udp/{port} -> {path} (want {want} frames)");
+
+    let started = std::time::Instant::now();
+    let mut n = 0u64;
+    let mut bytes = 0u64;
+    let mut gaps = 0u64;
+    let mut prev_seq: Option<u32> = None;
+    let mut last_frame_at: Option<std::time::Instant> = None;
+    let mut keyframes = 0u64;
+    let mut synced = false; // 收到第一个关键帧之前，写出去也是废的
+    let mut printed_first = false;
+    let mut last_req = std::time::Instant::now();
+
+    loop {
+        if n >= want {
+            break;
+        }
+        // 还没同步就主动要 IDR，不要傻等发送端的定期关键帧
+        if !synced && last_req.elapsed().as_millis() > 300 {
+            let _ = r.request_keyframe();
+            last_req = std::time::Instant::now();
+            println!("  -> requested keyframe");
+        }
+        match r.recv_frame()? {
+            Some(f) => {
+                if !printed_first {
+                    printed_first = true;
+                    println!(
+                        "  first frame: seq={} keyframe={} {}B",
+                        f.seq,
+                        f.keyframe,
+                        f.data.len()
+                    );
+                }
+                if f.keyframe {
+                    keyframes += 1;
+                    println!("  IDR seq={} {}B", f.seq, f.data.len());
+                }
+                if !synced {
+                    if !f.keyframe {
+                        // 没有 SPS/PPS/IDR 的流无法解码，直接丢
+                        continue;
+                    }
+                    synced = true;
+                    println!("  synced at seq={}", f.seq);
+                }
+                if let Some(p) = prev_seq {
+                    if f.seq > p + 1 {
+                        gaps += (f.seq - p - 1) as u64;
+                    }
+                }
+                prev_seq = Some(f.seq);
+                out.write_all(&f.data)?;
+                bytes += f.data.len() as u64;
+                n += 1;
+                last_frame_at = Some(std::time::Instant::now());
+            }
+            None => {
+                let idle = last_frame_at.map(|t| t.elapsed().as_secs());
+                if n == 0 && started.elapsed().as_secs() > 15 {
+                    return Err("15 秒没收到任何帧".into());
+                }
+                if let Some(idle) = idle {
+                    if idle > 5 {
+                        break; // 发端停了
+                    }
+                }
+            }
+        }
+    }
+    out.flush()?;
+
+    let secs = started.elapsed().as_secs_f64();
+    println!("\n--- recv report ---");
+    println!("frames     : {n}");
+    println!("bytes      : {bytes} ({:.1} KB/frame)", bytes as f64 / n.max(1) as f64 / 1024.0);
+    println!("packets    : {} ", r.packets_recv);
+    println!("rx bytes   : {}", r.bytes_recv);
+    println!("seq gaps   : {gaps}");
+    println!("keyframes  : {keyframes}");
+    println!("dropped    : {}", r.asm.dropped_incomplete);
+    println!("elapsed    : {secs:.2}s ({:.1} fps)", n as f64 / secs);
+    println!("-> {path}");
+    Ok(())
+}
+
+fn encode(path: &str, frames: u64, kbps: u32) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    let _ = rd_win::power::keep_awake();
+    let mut opened = None;
+    for attempt in 1..=8 {
+        match rd_win::dxgi::Duplicator::open_default() {
+            Ok(x) => {
+                opened = Some(x);
+                break;
+            }
+            Err(e) => {
+                if attempt == 1 {
+                    println!("  capture 打不开（{e}），尝试唤醒显示器");
+                }
+                rd_win::power::wake_display();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+    }
+    let mut d = opened.ok_or("采集失败：被控端屏幕关闭或已锁屏，读不到桌面")?;
+    println!("capture : {} ({}x{})", d.output_name, d.width, d.height);
+
+    // 丢首帧：DuplicateOutput 之后第一帧是黑的（实测）
+    let _ = d.with_frame(200, |_tex| Ok(()))?;
+
+    let mut enc = rd_win::nvenc::NvencEncoder::open(
+        d.device_ptr(),
+        d.width,
+        d.height,
+        60,
+        kbps * 1000,
+        rd_win::nvenc::Codec::H264,
+        120,
+    )
+    .map_err(|e| format!("encoder open 失败: {e}"))?;
+
+    let file = std::fs::File::create(path)?;
+    let mut out = std::io::BufWriter::new(file);
+
+    let started = std::time::Instant::now();
+    let mut n = 0u64;
+    let mut bytes = 0u64;
+    let mut keyframes = 0u64;
+    let mut last_len = 0u64;
+    let mut last_key = false;
+
+    while n < frames {
+        let got = d.with_frame(16, |tex| {
+            let f = enc.encode(tex, n % 60 == 0)?;
+            out.write_all(&f.data).map_err(|e| e.to_string())?;
+            last_len = f.data.len() as u64;
+            last_key = f.keyframe;
+            Ok(())
+        })?;
+
+        if got {
+            n += 1;
+            bytes += last_len;
+            if last_key {
+                keyframes += 1;
+            }
+        }
+    }
+    out.flush()?;
+
+    let secs = started.elapsed().as_secs_f64();
+    println!("encoded : {n} frames in {secs:.2}s ({:.1} fps)", n as f64 / secs);
+    println!("size    : {bytes} bytes ({:.1} KB/frame)", bytes as f64 / n as f64 / 1024.0);
+    println!("keyframe: {keyframes}");
+    println!("-> {path}");
+    Ok(())
+}
+
+fn shot(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = rd_win::power::keep_awake();
+    let mut opened = None;
+    for attempt in 1..=8 {
+        match rd_win::dxgi::Duplicator::open_default() {
+            Ok(x) => {
+                opened = Some(x);
+                break;
+            }
+            Err(e) => {
+                if attempt == 1 {
+                    println!("  capture 打不开（{e}），尝试唤醒显示器");
+                }
+                rd_win::power::wake_display();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+    }
+    let mut d = opened.ok_or("采集失败：被控端屏幕关闭或已锁屏，读不到桌面")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut seen = 0u32;
+    loop {
+        if let Some(frame) = d.grab(200)? {
+            seen += 1;
+            // 抽样亮度：全 0 说明拿回来的是黑帧（格式/拷贝/桌面状态问题）
+            let sum: u64 = frame.bgra.iter().step_by(997).map(|&b| b as u64).sum();
+            println!(
+                "frame seq={} {}x{} bytes={} sample_sum={}",
+                frame.seq,
+                frame.width,
+                frame.height,
+                frame.bgra.len(),
+                sum
+            );
+            if sum > 0 {
+                save_png(&frame, path)?;
+                println!("saved {path}");
+                return Ok(());
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!("5 秒内没拿到有效帧（试了 {seen} 帧，全是黑的）").into());
+        }
+    }
+}
+
+fn save_png(
+    frame: &rd_win::dxgi::CapturedFrame,
+    path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // BGRA -> RGBA
+    let mut rgba = vec![0u8; frame.bgra.len()];
+    for (i, px) in frame.bgra.chunks_exact(4).enumerate() {
+        rgba[i * 4] = px[2];
+        rgba[i * 4 + 1] = px[1];
+        rgba[i * 4 + 2] = px[0];
+        rgba[i * 4 + 3] = 255;
+    }
+
+    let file = std::fs::File::create(path)?;
+    let w = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, frame.width, frame.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&rgba)?;
+    Ok(())
+}
+
+fn capture(frames: u64) -> Result<(), Box<dyn std::error::Error>> {
+    let report = rd_win::dxgi::capture_report(frames, 16)?;
+    println!("\n--- capture report ---");
+    println!("frames        {}", report.frames);
+    println!("timeouts      {}", report.timeouts);
+    println!("coalesced     {}", report.coalesced);
+    println!("elapsed       {:.1} ms", report.elapsed_ms);
+    println!("fps           {:.1}", report.fps());
+    println!("interval avg  {:.2} ms", report.interval_avg());
+    println!("interval max  {:.2} ms", report.interval_max());
+    println!("dirty rects   {:.1} / frame", report.dirty_avg());
+    Ok(())
+}
+
+fn displays() -> Result<(), Box<dyn std::error::Error>> {
+    let adapters = rd_win::dxgi::adapter_list()?;
+    println!("adapters: {}", adapters.len());
+    for (i, a) in adapters.iter().enumerate() {
+        println!(
+            "\n[{i}] {}  vendor=0x{:04X} device=0x{:04X} vram={}MB  d3d11={}",
+            a.name, a.vendor_id, a.device_id, a.vram_mb, a.d3d11_ok
+        );
+        if a.outputs.is_empty() {
+            println!("    (no outputs)");
+        }
+        for o in &a.outputs {
+            println!(
+                "    {} {}x{} {}Hz attached={}",
+                o.device_name,
+                o.width,
+                o.height,
+                o.max_refresh_hz,
+                o.attached
+            );
+        }
+    }
+    Ok(())
+}
+
+fn self_test() -> bool {
+    let h = Header::new(MsgKind::KeyframeRequest, 0);
+    if Header::parse(&h.to_bytes()) != Some(h) {
+        return false;
+    }
+    !WindowsCapturer::new().capabilities().summary().is_empty()
+}
