@@ -1,0 +1,6 @@
+[toolchain]
+# 不要写死 host 三元组：本地是 x86_64-pc-windows-gnu（配 MinGW），
+# CI 上是 x86_64-pc-windows-msvc。写死会导致另一边无法解析这个 channel。
+channel = "stable"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

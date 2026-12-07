@@ -1,0 +1,14 @@
+# 便携 MinGW（.toolchain/ 里，不进版本库）
+# rustup 装的是 x86_64-pc-windows-gnu，链接必须用这个 gcc。
+[target.x86_64-pc-windows-gnu]
+linker = "C:/Users/00/Desktop/build/remodedesk/.toolchain/mingw64/bin/x86_64-w64-mingw32-gcc.exe"
+
+# 让 cc/ar 也能被 build script 找到（不依赖 PATH 里有没有 mingw）
+[env]
+CC_x86_64_pc_windows_gnu = { value = "C:/Users/00/Desktop/build/remodedesk/.toolchain/mingw64/bin/x86_64-w64-mingw32-gcc.exe", force = false }
+AR_x86_64_pc_windows_gnu = { value = "C:/Users/00/Desktop/build/remodedesk/.toolchain/mingw64/bin/ar.exe", force = false }
+
+[alias]
+b = "build"
+t = "test"
+r = "run --bin rd"

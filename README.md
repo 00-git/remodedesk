@@ -1,0 +1,100 @@
+# remodedesk
+
+免费、开源的 Windows 远程桌面与游戏串流工具。
+
+不运营任何中心服务：局域网直连，或者用 STUN 打洞点对点连接。
+
+## 特性
+
+- **低延迟**：1080p60 端到端约 5 ms（局域网实测）
+- **硬件编码**：NVIDIA NVENC 纹理零拷贝；无 NVENC 时自动降级到 openh264 软编
+- **GPU 呈现**：YUV 上传 + shader 缩放 + 不等垂直同步的 SwapChain
+- **NAT 打洞**：公共 STUN + 双向 UDP 打洞，不需要中转服务器
+- **自适应节流**：接收端处理不过来时自动降速，延迟不会无限累积
+- **单文件**：发布产物 1.4 MB，无任何非系统 DLL 依赖
+
+## 用法
+
+### 局域网
+
+```
+被控端： rd send 192.168.1.10:9000
+控制端： rd play 9000
+```
+
+### 跨网络（NAT 打洞）
+
+两边各跑一次，交换打印出来的公网地址：
+
+```
+A: rd punch 9900 223.x.x.x:PORT
+B: rd punch 9900 223.y.y.y:PORT
+```
+
+都显示「打洞成功」后，在同一个端口开流：
+
+```
+A: rd play 9900
+B: rd send 223.x.x.x:PORT 9900
+```
+
+对称型 NAT 打不通（那种只能靠中转），会明确报错。
+
+### 虚拟显示器 / 虚拟手柄
+
+本项目不自研驱动（自研需要代码签名证书，个人拿不到），
+使用已经签过名的开源驱动：
+
+```
+rd drivers                            # 看装了没
+scripts\install-drivers.ps1 -What all # 没装就装（下载官方包 + 打印 SHA256）
+rd displays                           # 装好后确认虚拟显示器出现
+```
+
+详见 [NOTICE.md](NOTICE.md)。
+
+## 构建
+
+需要 Rust 1.85+。Windows 上有两条路：
+
+```
+# 本地开发（GNU 工具链，需要 MinGW，产物依赖 3 个 DLL）
+cargo build --release
+
+# 发布（MSVC + 静态 CRT，单文件零依赖）
+RUSTFLAGS=-C target-feature=+crt-static cargo build --release
+```
+
+发布产物由 GitHub Actions 的 `release` 工作流派生（MSVC），
+标签推送即可触发。
+
+## 命令
+
+| 命令 | 说明 |
+| --- | --- |
+| `rd displays` | 列出显示器 |
+| `rd send <addr:port>` | 采集并推流（被控端） |
+| `rd play <port>` | 收流并显示（控制端） |
+| `rd punch <port> [peer]` | NAT 打洞 |
+| `rd drivers` | 检测第三方驱动 |
+| `rd bench-enc2 [nv12]` | 编码性能基准（合成运动画面） |
+| `rd encoders` | 枚举系统里的 H.264 编码器 |
+| `rd capture \| shot \| selftest` | 采集自检 |
+
+## 性能
+
+实测（1920x1080，局域网环回，60fps）：
+
+| 环节 | 耗时 |
+| --- | --- |
+| 采集 → 到达（含 NVENC） | 3.7 ms |
+| 解码（openh264） | 2.4 ms |
+| GPU 上传 | 0.9 ms |
+| 呈现 | 0.0 ms |
+| **合计** | **~5 ms** |
+
+启动到首帧约 0.45 秒。编码延迟 3.9 ms（p95 4.3）由硬件决定。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。第三方组件的许可与版权归属见 [NOTICE.md](NOTICE.md)。

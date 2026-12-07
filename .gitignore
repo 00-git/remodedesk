@@ -1,0 +1,21 @@
+/target
+/.toolchain
+*.pdb
+*.exe
+*.lib
+*.dll
+.vscode/
+.idea/
+*.log
+
+# 调试产物
+*.png
+*.jpg
+*.h264
+*.log
+*.etl
+
+
+# 本地分析笔记（不进仓库）
+notes/
+
