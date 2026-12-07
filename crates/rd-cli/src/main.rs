@@ -177,6 +177,22 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "drivers" => {
+            println!("=== 第三方驱动状态 ===");
+            println!("（本项目不自研驱动：自研需要代码签名证书，个人拿不到）");
+            println!();
+            for d in rd_win::drivers::detect_all() {
+                let mark = if d.found { "OK  " } else { "缺失" };
+                println!("[{mark}] {} ({})", d.name, d.kind);
+                println!("       {}", d.detail);
+                if !d.found {
+                    println!("       安装: {}", d.url);
+                }
+            }
+            println!();
+            println!("装好虚拟显示器后，用 rd displays 看它有没有出现。");
+            std::process::ExitCode::SUCCESS
+        }
         "play" => {
             let port = std::env::args()
                 .nth(2)

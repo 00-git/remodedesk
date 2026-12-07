@@ -8,6 +8,8 @@ pub mod player;
 pub mod mfenc;
 pub mod nv12;
 #[cfg(windows)]
+pub mod drivers;
+#[cfg(windows)]
 pub mod vconv;
 #[cfg(windows)]
 pub mod benchenc;
