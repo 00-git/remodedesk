@@ -337,6 +337,11 @@ impl UdpSender {
         self.session.is_some()
     }
 
+    /// 对端身份公钥（握手后才有）；用于查授权列表里的权限
+    pub fn peer_pubkey(&self) -> Option<[u8; 32]> {
+        self.session.as_ref().map(|s| s.peer_pubkey)
+    }
+
     /// 握手阶段用：原样发一个包（不加密）
     pub fn send_raw(&self, data: &[u8]) -> io::Result<()> {
         self.sock.send(data).map(|_| ())

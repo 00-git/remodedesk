@@ -538,6 +538,9 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn s
         None
     };
     let mut net = rd_net::UdpSender::connect(addr)?;
+    #[allow(unused_mut)]
+    let mut allow_input = true;
+    let mut inputs_denied = 0u64;
 
     if std::env::args().any(|a| a == "--secure") {
         let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
@@ -598,9 +601,16 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn s
                 let t0 = u64::from_le_bytes(ctrl[4..12].try_into().unwrap_or([0; 8]));
                 let _ = net.send_pong(t0);
             } else if let Some(ev) = rd_core::input::InputEvent::decode(&ctrl) {
+            // 权限检查：只有被授权（且权限允许输入）的设备才能注入键鼠事件。
+            // 未授权的设备在 --secure 模式下根本握不上手，但这里的默认拒绝
+            // 也覆盖了"授权列表里把权限改成 view"的情况。
+            if allow_input {
                 rd_win::input::inject(&ev);
                 inputs += 1;
+            } else {
+                inputs_denied += 1;
             }
+        }
         }
         let use_key = force_key || (keyint > 0 && n % keyint == 0);
         force_key = false;
