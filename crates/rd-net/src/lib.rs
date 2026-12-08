@@ -111,6 +111,13 @@ pub const MAX_PAYLOAD: usize = 1200;
 
 pub const FLAG_KEYFRAME: u8 = 0b0000_0001;
 pub const FLAG_LAST: u8 = 0b0000_0010;
+/// 该帧的 payload 是密文（见 crate::crypto）
+pub const FLAG_ENCRYPTED: u8 = 0b0000_0100;
+
+/// 控制包加密封装的前缀字节（明文控制包不会以它开头）
+pub const ENC_MAGIC: u8 = 0x45;
+/// 控制包信封头长度：1 字节 magic + 8 字节计数器
+pub const ENC_HDR: usize = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
@@ -156,6 +163,9 @@ impl Header {
     pub fn last(&self) -> bool {
         self.flags & FLAG_LAST != 0
     }
+    pub fn encrypted(&self) -> bool {
+        self.flags & FLAG_ENCRYPTED != 0
+    }
 
     pub fn to_bytes(self) -> [u8; HEADER_LEN] {
         let mut b = [0u8; HEADER_LEN];
@@ -198,13 +208,24 @@ pub fn now_us() -> u64 {
 
 /// 把一帧拆成若干 UDP 包。
 pub fn fragment(seq: u32, keyframe: bool, data: &[u8], ts_us: u64) -> Vec<Vec<u8>> {
+    fragment_with(seq, keyframe, false, data, ts_us)
+}
+
+/// 同上，但可指定 payload 是否为密文（加密后需要打 FLAG_ENCRYPTED）。
+pub fn fragment_with(
+    seq: u32,
+    keyframe: bool,
+    encrypted: bool,
+    data: &[u8],
+    ts_us: u64,
+) -> Vec<Vec<u8>> {
     let total = data.len().div_ceil(MAX_PAYLOAD).max(1);
     let mut out = Vec::with_capacity(total);
     for i in 0..total {
         let start = i * MAX_PAYLOAD;
         let end = (start + MAX_PAYLOAD).min(data.len());
         let chunk = &data[start..end];
-        let h = Header::new(
+        let mut h = Header::new(
             seq,
             i as u16,
             total as u16,
@@ -213,6 +234,9 @@ pub fn fragment(seq: u32, keyframe: bool, data: &[u8], ts_us: u64) -> Vec<Vec<u8
             chunk.len(),
             ts_us,
         );
+        if encrypted {
+            h.flags |= FLAG_ENCRYPTED;
+        }
         let mut pkt = Vec::with_capacity(HEADER_LEN + chunk.len());
         pkt.extend_from_slice(&h.to_bytes());
         pkt.extend_from_slice(chunk);
@@ -221,11 +245,60 @@ pub fn fragment(seq: u32, keyframe: bool, data: &[u8], ts_us: u64) -> Vec<Vec<u8
     out
 }
 
+/// 把控制包封进加密信封：`[0x45][计数器 u64][密文+tag]`。
+/// `to_server` = 方向是"控制端→被控端"（c2s）；否则是"被控端→控制端"。
+pub fn seal_ctl(session: &rd_core::handshake::Session, to_server: bool, ctr: u64, plain: &[u8]) -> Vec<u8> {
+    let ct = if to_server {
+        session.seal_ctl_c2s(ctr, plain)
+    } else {
+        session.seal_ctl_s2c(ctr, plain)
+    };
+    match ct {
+        Some(ct) => {
+            let mut v = Vec::with_capacity(ENC_HDR + ct.len());
+            v.push(ENC_MAGIC);
+            v.extend_from_slice(&ctr.to_le_bytes());
+            v.extend_from_slice(&ct);
+            v
+        }
+        None => Vec::new(),
+    }
+}
+
+/// 解控制包信封；`last` 用于拒绝重放。返回明文。
+pub fn open_ctl(
+    session: &rd_core::handshake::Session,
+    to_server: bool,
+    buf: &[u8],
+    last: &mut u64,
+) -> Option<Vec<u8>> {
+    if buf.len() < ENC_HDR + 16 || buf[0] != ENC_MAGIC {
+        return None;
+    }
+    let ctr = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+    if ctr <= *last {
+        return None; // 重放
+    }
+    let pt = if to_server {
+        session.open_ctl_c2s(ctr, &buf[ENC_HDR..])
+    } else {
+        session.open_ctl_s2c(ctr, &buf[ENC_HDR..])
+    }?;
+    *last = ctr;
+    Some(pt)
+}
+
 pub struct UdpSender {
     sock: UdpSocket,
     peer: SocketAddr,
     pub packets_sent: u64,
     pub bytes_sent: u64,
+    /// 握手完成后的会话密钥；设置后帧与控制包全部加密
+    session: Option<std::sync::Arc<rd_core::handshake::Session>>,
+    /// 发往控制端的控制包计数器
+    ctl_out: std::cell::Cell<u64>,
+    /// 已接受的控制包计数器（防重放）
+    ctl_in_last: std::cell::Cell<u64>,
 }
 
 /// 接收端喊「给我一个 IDR」用的控制包。
@@ -249,7 +322,19 @@ impl UdpSender {
             peer,
             packets_sent: 0,
             bytes_sent: 0,
+            session: None,
+            ctl_out: std::cell::Cell::new(0),
+            ctl_in_last: std::cell::Cell::new(0),
         })
+    }
+
+    /// 握手完成后装上会话密钥：此后帧与控制包都会加密
+    pub fn set_session(&mut self, s: std::sync::Arc<rd_core::handshake::Session>) {
+        self.session = Some(s);
+    }
+
+    pub fn is_secure(&self) -> bool {
+        self.session.is_some()
     }
 
     pub fn peer(&self) -> SocketAddr {
@@ -303,7 +388,19 @@ impl UdpSender {
         data: &[u8],
         ts_us: u64,
     ) -> io::Result<u32> {
-        let packets = fragment(seq, keyframe, data, ts_us);
+        let packets = match &self.session {
+            Some(s) => {
+                // 帧的 payload 整体加密：明文是 [ts_us(8)][data]，nonce 用帧序号
+                let mut plain = Vec::with_capacity(8 + data.len());
+                plain.extend_from_slice(&ts_us.to_le_bytes());
+                plain.extend_from_slice(data);
+                match s.seal_s2c(seq as u64, &plain) {
+                    Some(ct) => fragment_with(seq, keyframe, true, &ct, ts_us),
+                    None => return Ok(0),
+                }
+            }
+            None => fragment(seq, keyframe, data, ts_us),
+        };
         for p in &packets {
             // socket 是非阻塞的，发送缓冲满时 send 会返回 WouldBlock(10035)。
             // 这种情况不能当成致命错误退出（客户端刚启动、瞬时突发都会触发），
@@ -415,6 +512,10 @@ pub struct UdpReceiver {
     clock_offset_us: i64,
     /// 最近的 (rtt, 偏移) 样本：只信 rtt 最小的那次（排队越少越准）
     offset_samples: Vec<(u64, i64)>,
+    /// 握手完成后的会话密钥；设置后只接受加密包
+    session: Option<std::sync::Arc<rd_core::handshake::Session>>,
+    ctl_out: std::cell::Cell<u64>,
+    ctl_in_last: std::cell::Cell<u64>,
 }
 
 impl UdpReceiver {
@@ -433,7 +534,19 @@ impl UdpReceiver {
             last_peer: None,
             clock_offset_us: 0,
             offset_samples: Vec::new(),
+            session: None,
+            ctl_out: std::cell::Cell::new(0),
+            ctl_in_last: std::cell::Cell::new(0),
         })
+    }
+
+    /// 握手完成后装上会话密钥：此后只接受加密包，发出的控制包也加密
+    pub fn set_session(&mut self, s: std::sync::Arc<rd_core::handshake::Session>) {
+        self.session = Some(s);
+    }
+
+    pub fn is_secure(&self) -> bool {
+        self.session.is_some()
     }
 
     /// 本机时间 + offset ≈ 发送端时间
@@ -499,28 +612,60 @@ impl UdpReceiver {
                 Err(e) => return Err(e),
             };
             self.last_peer = Some(from);
+            self.packets_recv += 1;
+            self.bytes_recv += n as u64;
+
+            // ---- 有会话时：只接受加密包 ----
+            if let Some(sess) = &self.session {
+                // 加密控制包（输入/速率/心跳）
+                if n >= ENC_HDR && self.buf[0] == ENC_MAGIC {
+                    let mut last = self.ctl_in_last.get();
+                    if let Some(pt) = open_ctl(sess, true, &self.buf[..n], &mut last) {
+                        self.ctl_in_last.set(last);
+                        if pt.len() == 20 && &pt[..4] == PONG {
+                            let t0 = u64::from_le_bytes(pt[4..12].try_into().unwrap_or([0; 8]));
+                            let t1 = u64::from_le_bytes(pt[12..20].try_into().unwrap_or([0; 8]));
+                            self.on_pong(t0, t1);
+                        }
+                        // 其他控制包由调用方通过 poll 接口获取不到，这里仅做丢弃
+                    }
+                    continue;
+                }
+                // 加密帧
+                let Some(h) = Header::parse(&self.buf[..n]) else {
+                    continue;
+                };
+                if !h.encrypted() {
+                    continue; // 明文帧一律丢弃，防注入
+                }
+                let payload_end = (HEADER_LEN + h.payload_len as usize).min(n);
+                let payload = &self.buf[HEADER_LEN..payload_end];
+                if let Some(f) = self.asm.push(h, payload) {
+                    let Some(pt) = sess.open_s2c(f.seq as u64, &f.data) else {
+                        continue; // 解密失败：被篡改或伪造
+                    };
+                    if pt.len() < 8 {
+                        continue;
+                    }
+                    let ts = u64::from_le_bytes(pt[..8].try_into().unwrap_or([0; 8]));
+                    return Ok(Some(ReassembledFrame {
+                        seq: f.seq,
+                        keyframe: f.keyframe,
+                        data: pt[8..].to_vec(),
+                        ts_us: ts,
+                    }));
+                }
+                continue;
+            }
+
+            // ---- 无会话：明文路径 ----
             // 时钟同步回复：t0(对端发出) + t1(本机收到时刻)
             if n == 20 && &self.buf[..4] == PONG {
                 let t0 = u64::from_le_bytes(self.buf[4..12].try_into().unwrap_or([0; 8]));
                 let t1 = u64::from_le_bytes(self.buf[12..20].try_into().unwrap_or([0; 8]));
-                let t3 = now_us();
-                let rtt = t3.saturating_sub(t0) as i64;
-                // offset = t1 - (t0 + rtt/2)：本机时间 + offset ≈ 对端时间
-                let sample = t1 as i64 - (t0 as i64 + rtt / 2);
-                self.offset_samples.push((rtt as u64, sample));
-                if self.offset_samples.len() > 8 {
-                    self.offset_samples.remove(0);
-                }
-                // 只信 rtt 最小的样本：排队和调度只会让 rtt 变大
-                if let Some((_, best)) = self.offset_samples.iter().min_by_key(|(r, _)| *r) {
-                    self.clock_offset_us = *best;
-                }
-                self.packets_recv += 1;
-                self.bytes_recv += n as u64;
+                self.on_pong(t0, t1);
                 continue;
             }
-            self.packets_recv += 1;
-            self.bytes_recv += n as u64;
 
             let Some(h) = Header::parse(&self.buf[..n]) else {
                 continue;
@@ -529,6 +674,97 @@ impl UdpReceiver {
             let payload = &self.buf[HEADER_LEN..payload_end];
             if let Some(f) = self.asm.push(h, payload) {
                 return Ok(Some(f));
+            }
+        }
+    }
+
+    /// 处理一次 pong：更新时钟偏移估计（只信 rtt 最小的样本）
+    fn on_pong(&mut self, t0: u64, t1: u64) {
+        let t3 = now_us();
+        let rtt = t3.saturating_sub(t0) as i64;
+        let sample = t1 as i64 - (t0 as i64 + rtt / 2);
+        self.offset_samples.push((rtt as u64, sample));
+        if self.offset_samples.len() > 8 {
+            self.offset_samples.remove(0);
+        }
+        if let Some((_, best)) = self.offset_samples.iter().min_by_key(|(r, _)| *r) {
+            self.clock_offset_us = *best;
+        }
+    }
+}
+
+#[cfg(test)]
+mod secure_tests {
+    use super::*;
+    use rd_core::handshake::{ClientHandshake, HostHandshake};
+    use rd_core::identity::Identity;
+    use std::sync::Arc;
+
+    /// 跑一次进程内握手，返回（控制端会话，被控端会话）
+    fn handshake_pair() -> (rd_core::handshake::Session, rd_core::handshake::Session) {
+        let host_id = Identity::from_seed(&[7u8; 32]);
+        let client_id = Identity::from_seed(&[8u8; 32]);
+        let mut ch = ClientHandshake::new(&client_id, None).unwrap();
+        let mut hh = HostHandshake::new(&host_id, vec![client_id.public_key()], None);
+        let reply = hh.on_hello(&ch.hello()).unwrap();
+        let auth = ch.on_reply(&reply).unwrap();
+        let (ok, outcome) = hh.on_auth(&auth);
+        let outcome = outcome.expect("host ok");
+        let cs = ch.on_ok(&ok).expect("client ok");
+        (cs, outcome.session)
+    }
+
+    #[test]
+    fn encrypted_frame_roundtrip_over_udp() {
+        let (client_session, host_session) = handshake_pair();
+        let port: u16 = 45991;
+        let mut rx = UdpReceiver::bind(port).expect("bind");
+        rx.set_session(Arc::new(client_session));
+        rx.set_read_timeout_ms(200).expect("timeout");
+
+        let mut tx = UdpSender::connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .expect("connect");
+        tx.set_session(Arc::new(host_session));
+
+        let payload = b"encrypted payload that must survive";
+        let ts = now_us();
+        tx.send_frame_at(1, true, payload, ts).expect("send");
+
+        let mut got = None;
+        for _ in 0..20 {
+            match rx.recv_frame() {
+                Ok(Some(f)) => {
+                    got = Some(f);
+                    break;
+                }
+                Ok(None) => continue,
+                Err(e) => panic!("recv error: {e}"),
+            }
+        }
+        let f = got.expect("应当收到解密后的帧");
+        assert_eq!(f.data, payload);
+        assert!(f.keyframe);
+        assert_eq!(f.ts_us, ts);
+    }
+
+    #[test]
+    fn plaintext_frame_rejected_when_session_set() {
+        let (client_session, _host_session) = handshake_pair();
+        let port: u16 = 45992;
+        let mut rx = UdpReceiver::bind(port).expect("bind");
+        rx.set_session(Arc::new(client_session));
+        rx.set_read_timeout_ms(150).expect("timeout");
+
+        let mut tx = UdpSender::connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .expect("connect");
+        tx.send_frame_at(1, false, b"plaintext should be dropped", now_us())
+            .expect("send");
+
+        for _ in 0..10 {
+            match rx.recv_frame() {
+                Ok(Some(_)) => panic!("明文帧不应该被接受"),
+                Ok(None) => continue,
+                Err(e) => panic!("recv error: {e}"),
             }
         }
     }

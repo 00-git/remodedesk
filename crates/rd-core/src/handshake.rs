@@ -69,6 +69,10 @@ impl std::error::Error for HandshakeError {}
 pub struct Session {
     c2s: ChaCha20Poly1305,
     s2c: ChaCha20Poly1305,
+    /// 控制通道（输入/速率/心跳）单独用一套密钥：
+    /// 帧用帧序号当 nonce，控制包用计数器，混用同一个密钥会导致 nonce 碰撞。
+    ctl_c2s: ChaCha20Poly1305,
+    ctl_s2c: ChaCha20Poly1305,
     pub peer_pubkey: [u8; 32],
 }
 
@@ -84,6 +88,18 @@ impl Session {
     }
     pub fn open_s2c(&self, seq: u64, ciphertext: &[u8]) -> Option<Vec<u8>> {
         self.s2c.decrypt(&nonce(seq), ciphertext).ok()
+    }
+    pub fn seal_ctl_c2s(&self, seq: u64, plaintext: &[u8]) -> Option<Vec<u8>> {
+        self.ctl_c2s.encrypt(&nonce(seq), plaintext).ok()
+    }
+    pub fn open_ctl_c2s(&self, seq: u64, ciphertext: &[u8]) -> Option<Vec<u8>> {
+        self.ctl_c2s.decrypt(&nonce(seq), ciphertext).ok()
+    }
+    pub fn seal_ctl_s2c(&self, seq: u64, plaintext: &[u8]) -> Option<Vec<u8>> {
+        self.ctl_s2c.encrypt(&nonce(seq), plaintext).ok()
+    }
+    pub fn open_ctl_s2c(&self, seq: u64, ciphertext: &[u8]) -> Option<Vec<u8>> {
+        self.ctl_s2c.decrypt(&nonce(seq), ciphertext).ok()
     }
 }
 
@@ -125,20 +141,28 @@ fn pairing_proof(code: &str, transcript_hash: &[u8; 32]) -> [u8; 16] {
     out
 }
 
-fn derive(shared: &[u8; 32], transcript_hash: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+fn derive(shared: &[u8; 32], transcript_hash: &[u8; 32]) -> [[u8; 32]; 4] {
     let hk = Hkdf::<Sha256>::new(Some(transcript_hash), shared);
-    let mut c2s = [0u8; 32];
-    let mut s2c = [0u8; 32];
-    hk.expand(b"remodedesk c2s", &mut c2s).expect("hkdf c2s");
-    hk.expand(b"remodedesk s2c", &mut s2c).expect("hkdf s2c");
-    (c2s, s2c)
+    let mut out = [[0u8; 32]; 4];
+    let labels: [&[u8]; 4] = [
+        b"remodedesk c2s",
+        b"remodedesk s2c",
+        b"remodedesk ctl c2s",
+        b"remodedesk ctl s2c",
+    ];
+    for (i, label) in labels.iter().enumerate() {
+        hk.expand(label, &mut out[i]).expect("hkdf expand");
+    }
+    out
 }
 
 fn make_session(shared: &[u8; 32], t: &[u8; 32], peer_pubkey: [u8; 32]) -> Session {
-    let (c2s, s2c) = derive(shared, t);
+    let [c2s, s2c, ctl_c2s, ctl_s2c] = derive(shared, t);
     Session {
         c2s: ChaCha20Poly1305::new(Key::from_slice(&c2s)),
         s2c: ChaCha20Poly1305::new(Key::from_slice(&s2c)),
+        ctl_c2s: ChaCha20Poly1305::new(Key::from_slice(&ctl_c2s)),
+        ctl_s2c: ChaCha20Poly1305::new(Key::from_slice(&ctl_s2c)),
         peer_pubkey,
     }
 }
