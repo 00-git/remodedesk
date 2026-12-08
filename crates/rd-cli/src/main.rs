@@ -300,6 +300,81 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "crypto" => {
+            use rd_core::handshake::{ClientHandshake, HostHandshake};
+            use rd_core::identity::Identity;
+
+            println!("=== 握手演示（本机两端，真实密码学运算）===");
+            let host_id = Identity::generate().expect("host id");
+            let client_id = Identity::generate().expect("client id");
+            println!("被控端识别码  {}", host_id.device_id());
+            println!("控制端识别码  {}", client_id.device_id());
+
+            let mut client = ClientHandshake::new(&client_id, None).expect("client");
+            let mut host = HostHandshake::new(&host_id, vec![client_id.public_key()], None);
+
+            let hello = client.hello();
+            println!("1. HELLO   {} 字节", hello.len());
+            let reply = host.on_hello(&hello).expect("reply");
+            println!("2. REPLY   {} 字节", reply.len());
+            let auth = client.on_reply(&reply).expect("auth");
+            println!("3. AUTH    {} 字节", auth.len());
+            let (ok, outcome) = host.on_auth(&auth);
+            let outcome = match outcome {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("被控端拒绝: {e}");
+                    return std::process::ExitCode::from(1);
+                }
+            };
+            println!("4. OK      {} 字节", ok.len());
+            let client_session = match client.on_ok(&ok) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("客户端握手失败: {e}");
+                    return std::process::ExitCode::from(1);
+                }
+            };
+
+            // 双方对同一明文、同一序号必须产生相同密文（证明密钥一致）
+            let probe = b"remodedesk key agreement probe";
+            let a = client_session.seal_c2s(0, probe).unwrap();
+            let b = outcome.session.seal_c2s(0, probe).unwrap();
+            println!();
+            println!("会话密钥一致性  {}", if a == b { "一致 ✅" } else { "不一致 ❌" });
+
+            // 双向加解密
+            let ct = client_session.seal_c2s(1, b"kb event").unwrap();
+            let pt = outcome.session.open_c2s(1, &ct).unwrap();
+            println!("控制端→被控端   {} 字节 → {} 字节，内容 {}",
+                b"kb event".len(), ct.len(), if pt == b"kb event" { "正确 ✅" } else { "错误 ❌" });
+            let ct2 = outcome.session.seal_s2c(1, b"video packet").unwrap();
+            let pt2 = client_session.open_s2c(1, &ct2).unwrap();
+            println!("被控端→控制端   {} 字节 → {} 字节，内容 {}",
+                b"video packet".len(), ct2.len(), if pt2 == b"video packet" { "正确 ✅" } else { "错误 ❌" });
+
+            // 篡改
+            let mut bad = ct.clone();
+            let last = bad.len() - 1;
+            bad[last] ^= 0xff;
+            println!("篡改后的包      {}", if outcome.session.open_c2s(1, &bad).is_none() { "被拒绝 ✅" } else { "竟然通过了 ❌" });
+            println!("重放（错误序号）{}", if outcome.session.open_c2s(2, &ct).is_none() { "被拒绝 ✅" } else { "竟然通过了 ❌" });
+
+            // 吞吐
+            println!();
+            let payload = vec![0x5au8; 1200];
+            let n = 20_000;
+            let t0 = std::time::Instant::now();
+            for i in 0..n {
+                let _ = client_session.seal_c2s(i as u64 + 10, &payload);
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            let mbps = (n as f64 * payload.len() as f64) / dt / 1e6;
+            println!("加密吞吐        {:.0} MB/s（1200 字节包，{} 次，{:.1} ms）", mbps, n, dt * 1000.0);
+            println!("单包开销        {} 字节（ChaCha20-Poly1305 tag）", 16);
+
+            std::process::ExitCode::SUCCESS
+        }
         "play" => {
             let port = std::env::args()
                 .nth(2)

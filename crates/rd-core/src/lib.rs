@@ -9,6 +9,7 @@ pub const CRATE_NAME: &str = "rd-core";
 
 pub mod identity;
 pub mod trust;
+pub mod handshake;
 
 pub mod frame {
     /// GPU 帧句柄——跨平台抽象的唯一合法形态。
