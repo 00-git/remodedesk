@@ -7,6 +7,9 @@
 
 pub const CRATE_NAME: &str = "rd-core";
 
+pub mod identity;
+pub mod trust;
+
 pub mod frame {
     /// GPU 帧句柄——跨平台抽象的唯一合法形态。
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,4 +358,12 @@ pub mod proto {
             assert_eq!(Header::parse(&b), None);
         }
     }
+}
+
+/// 已授权设备列表文件路径
+pub fn trust_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))?;
+    Some(base.join("remodedesk").join("trusted.txt"))
 }

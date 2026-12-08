@@ -193,6 +193,113 @@ fn main() -> std::process::ExitCode {
             println!("装好虚拟显示器后，用 rd displays 看它有没有出现。");
             std::process::ExitCode::SUCCESS
         }
+        "id" => {
+            let reset = std::env::args().skip(2).any(|a| a == "--reset");
+            let path = match rd_core::identity::identity_path() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return std::process::ExitCode::from(1);
+                }
+            };
+            if reset {
+                let _ = std::fs::remove_file(&path);
+            }
+            match rd_core::identity::Identity::load_or_create() {
+                Ok(id) => {
+                    println!("设备识别码   {}", id.device_id());
+                    println!("（输入时不用空格，就是 {}）", id.device_id_digits());
+                    println!("公钥指纹     {}", id.fingerprint());
+                    println!("身份文件     {}", path.display());
+                    if reset {
+                        println!("已重新生成：旧识别码作废，之前配对过的设备需要重新配对。");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("读取身份失败: {e}");
+                    return std::process::ExitCode::from(1);
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        "trust" => {
+            use rd_core::trust::{Permission, TrustStore};
+            let sub = std::env::args().nth(2).unwrap_or_else(|| "list".to_string());
+            let mut store = TrustStore::load();
+            match sub.as_str() {
+                "list" => {
+                    let path = rd_core::trust_path();
+                    if let Some(p) = &path {
+                        println!("授权列表文件: {}", p.display());
+                    }
+                    if store.is_empty() {
+                        println!("（还没有授权任何设备）");
+                        println!("配对成功后会自动出现在这里；也可以手动：rd trust add <公钥hex> [备注名]");
+                    } else {
+                        println!("{:<13} {:<10} {:<8} {}", "识别码", "权限", "备注", "公钥前 8 位");
+                        for d in store.list() {
+                            let pk = d.pubkey;
+                            let short: String = pk.iter().take(4).map(|b| format!("{b:02x}")).collect();
+                            println!(
+                                "{:<13} {:<10} {:<8} {}",
+                                d.device_id(),
+                                d.permission.as_str(),
+                                d.name,
+                                short
+                            );
+                        }
+                    }
+                }
+                "add" => {
+                    let Some(pk_hex) = std::env::args().nth(3) else {
+                        eprintln!("用法: rd trust add <公钥hex(64位)> [备注名]");
+                        return std::process::ExitCode::from(1);
+                    };
+                    let name = std::env::args().nth(4).unwrap_or_default();
+                    let bytes = match hex32(&pk_hex) {
+                        Some(b) => b,
+                        None => {
+                            eprintln!("公钥必须是 64 位十六进制");
+                            return std::process::ExitCode::from(1);
+                        }
+                    };
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let added = store.add(bytes, &name, Permission::Control, now);
+                    if let Err(e) = store.save() {
+                        eprintln!("保存失败: {e}");
+                        return std::process::ExitCode::from(1);
+                    }
+                    println!(
+                        "{}设备：识别码 {}",
+                        if added { "已授权" } else { "已更新" },
+                        rd_core::identity::format_id(&bytes)
+                    );
+                }
+                "rm" => {
+                    let Some(digits) = std::env::args().nth(3) else {
+                        eprintln!("用法: rd trust rm <九位识别码>");
+                        return std::process::ExitCode::from(1);
+                    };
+                    if store.remove_by_id(&digits) {
+                        if let Err(e) = store.save() {
+                            eprintln!("保存失败: {e}");
+                            return std::process::ExitCode::from(1);
+                        }
+                        println!("已撤销 {digits}");
+                    } else {
+                        println!("没找到识别码 {digits}");
+                    }
+                }
+                other => {
+                    eprintln!("未知子命令: {other}（可用: list / add / rm）");
+                    return std::process::ExitCode::from(1);
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
         "play" => {
             let port = std::env::args()
                 .nth(2)
@@ -1084,4 +1191,20 @@ fn self_test() -> bool {
         return false;
     }
     !WindowsCapturer::new().capabilities().summary().is_empty()
+}
+
+/// 解析 64 位十六进制公钥
+fn hex32(s: &str) -> Option<[u8; 32]> {
+    let s = s.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (b[i * 2] as char).to_digit(16)?;
+        let lo = (b[i * 2 + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
 }
