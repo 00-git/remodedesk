@@ -1,0 +1,122 @@
+//! 把 rd-core 的握手接到真实 UDP 连接上。
+//!
+//! 控制端主动发起，被控端等待；握手成功后双方拿到同一套会话密钥，
+//! 之后的帧和控制包全部加密（见 rd-net 的 session 逻辑）。
+
+use rd_core::handshake::{ClientHandshake, HostHandshake, Session};
+use rd_core::identity::Identity;
+use rd_core::trust::{Permission, TrustStore};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// 控制端：向被控端发起握手。`code` 是首次配对时被控端屏幕上显示的 6 位码。
+pub fn client_handshake(
+    tx: &rd_net::UdpSender,
+    id: &Identity,
+    code: Option<String>,
+) -> Result<Arc<Session>, String> {
+    let mut ch = ClientHandshake::new(id, code).map_err(|e| e.to_string())?;
+    let hello = ch.hello();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    // 重发 HELLO 直到拿到 REPLY：UDP 会丢包，对端也可能刚起来
+    while Instant::now() < deadline {
+        tx.send_raw(&hello).map_err(|e| format!("发送 HELLO 失败: {e}"))?;
+        let mut got_reply = false;
+        let round = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < round {
+            let Some(reply) = tx.recv_raw(200) else {
+                continue;
+            };
+            // 不是 REPLY 的包（比如别人发的控制包）直接跳过
+            let Ok(auth) = ch.on_reply(&reply) else {
+                continue;
+            };
+            got_reply = true;
+            tx.send_raw(&auth).map_err(|e| format!("发送 AUTH 失败: {e}"))?;
+            let wait = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < wait {
+                let Some(ok) = tx.recv_raw(200) else {
+                    continue;
+                };
+                match ch.on_ok(&ok) {
+                    Ok(session) => return Ok(Arc::new(session)),
+                    Err(e) => return Err(format!("握手被拒绝: {e}")),
+                }
+            }
+            return Err("被控端没有回 OK".into());
+        }
+        if got_reply {
+            break;
+        }
+    }
+    Err("握手超时：对端没有响应（地址错了？被控端没开 --secure？）".into())
+}
+
+/// 被控端：等待控制端握手。成功后返回会话。
+///
+/// `code` 是本次连接的配对码；已在授权列表里的设备不需要它。
+pub fn host_handshake(
+    rx: &mut rd_net::UdpReceiver,
+    id: &Identity,
+    trust: &mut TrustStore,
+    code: Option<String>,
+) -> Result<Arc<Session>, String> {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut last_err: Option<String> = None;
+
+    while Instant::now() < deadline {
+        let Some((pkt, from)) = rx.recv_raw(500) else {
+            continue;
+        };
+        // 每次来一个 HELLO 都重建状态机（可能是别人在扫）
+        let trusted: Vec<[u8; 32]> = trust.list().iter().map(|d| d.pubkey).collect();
+        let mut hh = HostHandshake::new(id, trusted, code.clone());
+        let reply = match hh.on_hello(&pkt) {
+            Ok(r) => r,
+            Err(_) => continue, // 不是握手包，忽略
+        };
+        rx.send_raw_to(&reply, from).map_err(|e| format!("发送 REPLY 失败: {e}"))?;
+
+        let Some((auth_pkt, from2)) = rx.recv_raw(3000) else {
+            last_err = Some("控制端没有回 AUTH".into());
+            continue;
+        };
+        if from2 != from {
+            last_err = Some("AUTH 来源地址不一致".into());
+            continue;
+        }
+        let (resp, outcome) = hh.on_auth(&auth_pkt);
+        rx.send_raw_to(&resp, from).map_err(|e| format!("发送结果失败: {e}"))?;
+
+        match outcome {
+            Ok(o) => {
+                if o.newly_paired {
+                    let _ = trust.add(o.peer_pubkey, "配对设备", Permission::Control, now_secs());
+                    let _ = trust.save();
+                }
+                return Ok(Arc::new(o.session));
+            }
+            Err(e) => {
+                last_err = Some(e.to_string());
+                continue;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "等待控制端超时".into()))
+}
+
+/// 生成 6 位配对码（用时间纳秒低位，够用；不是密码学级别，只用一次）
+pub fn generate_code() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!("{:06}", (nanos as u64 % 900_000) + 100_000)
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}

@@ -337,6 +337,26 @@ impl UdpSender {
         self.session.is_some()
     }
 
+    /// 握手阶段用：原样发一个包（不加密）
+    pub fn send_raw(&self, data: &[u8]) -> io::Result<()> {
+        self.sock.send(data).map(|_| ())
+    }
+
+    /// 握手阶段用：等一个包，最多等 timeout_ms。socket 是非阻塞的，这里自旋。
+    pub fn recv_raw(&self, timeout_ms: u64) -> Option<Vec<u8>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        let mut buf = [0u8; 2048];
+        loop {
+            if let Ok(n) = self.sock.recv(&mut buf) {
+                return Some(buf[..n].to_vec());
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     pub fn peer(&self) -> SocketAddr {
         self.peer
     }
@@ -543,6 +563,22 @@ impl UdpReceiver {
     /// 握手完成后装上会话密钥：此后只接受加密包，发出的控制包也加密
     pub fn set_session(&mut self, s: std::sync::Arc<rd_core::handshake::Session>) {
         self.session = Some(s);
+    }
+
+    /// 握手阶段用：向指定地址原样发一个包（不加密）
+    pub fn send_raw_to(&self, data: &[u8], peer: SocketAddr) -> io::Result<()> {
+        self.sock.send_to(data, peer).map(|_| ())
+    }
+
+    /// 握手阶段用：等一个包，返回 (数据, 对端地址)
+    pub fn recv_raw(&mut self, timeout_ms: u64) -> Option<(Vec<u8>, SocketAddr)> {
+        let _ = self.set_read_timeout_ms(timeout_ms);
+        if let Ok((n, from)) = self.sock.recv_from(&mut self.buf) {
+            let data = self.buf[..n].to_vec();
+            self.last_peer = Some(from);
+            return Some((data, from));
+        }
+        None
     }
 
     pub fn is_secure(&self) -> bool {

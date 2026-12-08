@@ -1,6 +1,7 @@
 //! `rd`：开发期自检入口。先有测量，再有功能。
 
 mod punch;
+mod secure;
 
 use rd_core::proto::{Header, MsgKind, VERSION};
 use rd_core::traits::Capturer;
@@ -538,6 +539,22 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn s
     };
     let mut net = rd_net::UdpSender::connect(addr)?;
 
+    if std::env::args().any(|a| a == "--secure") {
+        let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
+        println!("本机识别码    {}", id.device_id());
+        let code = arg_after("--code");
+        match secure::client_handshake(&net, &id, code) {
+            Ok(s) => {
+                net.set_session(s);
+                println!("握手成功：帧与控制包已加密");
+            }
+            Err(e) => {
+                eprintln!("握手失败: {e}");
+                return Err(e.into());
+            }
+        }
+    }
+
     println!(
         "sending {} -> {} ({}x{}, {} kbps)",
         d.output_name, addr, d.width, d.height, kbps
@@ -792,6 +809,26 @@ fn display(sub: &str, arg: Option<String>) -> Result<(), Box<dyn std::error::Err
 fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let mut rx = rd_net::UdpReceiver::bind(port)?;
     rx.set_read_timeout_ms(5)?;
+
+    if std::env::args().any(|a| a == "--secure") {
+        let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
+        let code = arg_after("--code").unwrap_or_else(secure::generate_code);
+        println!("本机识别码    {}", id.device_id());
+        println!("配对码        {code}   （控制端用 --code {code}）");
+        let mut trust = rd_core::trust::TrustStore::load();
+        match secure::host_handshake(&mut rx, &id, &mut trust, Some(code)) {
+            Ok(s) => {
+                rx.set_session(s);
+                println!("握手成功：此后只接受加密包");
+            }
+            Err(e) => {
+                eprintln!("握手失败: {e}");
+                return Err(e.into());
+            }
+        }
+        rx.set_read_timeout_ms(5)?;
+    }
+
     let mut player = rd_win::player::Player::open("remodedesk — 远端桌面")?;
 
     println!("playing udp/{port} — Esc 退出");
@@ -1282,4 +1319,17 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
         out[i] = ((hi << 4) | lo) as u8;
     }
     Some(out)
+}
+/// 取 `--name value` 形式的参数值
+fn arg_after(name: &str) -> Option<String> {
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if a == name {
+            return it.next();
+        }
+        if let Some(rest) = a.strip_prefix(&format!("{name}=")) {
+            return Some(rest.to_string());
+        }
+    }
+    None
 }
