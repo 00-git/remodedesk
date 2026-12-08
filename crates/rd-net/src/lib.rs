@@ -217,6 +217,15 @@ impl Header {
 }
 
 /// 当前 Unix 微秒时间戳。
+/// 帧加密的 nonce：高 24 位放流编号，低 40 位放帧序号。
+///
+/// 为什么必须加流前缀：多路复用之后两条流会有相同的帧序号。
+/// 如果 nonce 只用序号，同一个密钥上就会出现重复 nonce，
+/// ChaCha20-Poly1305 的密钥流被复用 → 既泄密又可被伪造。
+pub fn nonce_seq(stream: u16, seq: u32) -> u64 {
+    ((stream as u64) << 40) | (seq as u64 & 0x0000_00FF_FFFF_FFFF)
+}
+
 pub fn now_us() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -437,7 +446,7 @@ impl UdpSender {
                 let mut plain = Vec::with_capacity(8 + data.len());
                 plain.extend_from_slice(&ts_us.to_le_bytes());
                 plain.extend_from_slice(data);
-                match s.seal_s2c(seq as u64, &plain) {
+                match s.seal_s2c(nonce_seq(STREAM_VIDEO, seq), &plain) {
                     Some(ct) => fragment_with(seq, keyframe, true, &ct, ts_us),
                     None => return Ok(0),
                 }
@@ -735,7 +744,7 @@ impl UdpReceiver {
                 let payload_end = (HEADER_LEN + h.payload_len as usize).min(n);
                 let payload = &self.buf[HEADER_LEN..payload_end];
                 if let Some(f) = self.asm.push(h, payload) {
-                    let Some(pt) = sess.open_s2c(f.seq as u64, &f.data) else {
+                    let Some(pt) = sess.open_s2c(nonce_seq(f.stream, f.seq), &f.data) else {
                         continue; // 解密失败：被篡改或伪造
                     };
                     if pt.len() < 8 {
