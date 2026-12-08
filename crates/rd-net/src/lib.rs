@@ -472,6 +472,8 @@ impl UdpSender {
 
 #[derive(Debug)]
 pub struct ReassembledFrame {
+    /// 流编号（0=视频）
+    pub stream: u16,
     pub seq: u32,
     pub keyframe: bool,
     pub data: Vec<u8>,
@@ -479,67 +481,100 @@ pub struct ReassembledFrame {
     pub ts_us: u64,
 }
 
-/// 按帧序号重组。乱序、重复、缺片都处理；缺片超时直接丢弃整帧（不阻塞后续）。
+/// 单条流的重组状态
 #[derive(Default)]
-pub struct Assembler {
+struct StreamState {
     cur_seq: Option<u32>,
     parts: HashMap<u16, Vec<u8>>,
     frag_cnt: u16,
     keyframe: bool,
     ts_us: u64,
+}
+
+/// 按 (流, 帧序号) 重组。乱序、重复、缺片都处理；缺片直接丢弃整帧（不阻塞后续）。
+///
+/// 每条流独立：文件传输丢包不会拖垮视频，音频也不会被视频的大帧卡住。
+#[derive(Default)]
+pub struct Assembler {
+    streams: HashMap<u16, StreamState>,
     pub dropped_incomplete: u64,
     pub frames: u64,
+    /// 同时跟踪的流数上限，防止伪造 stream_id 撑爆内存
+    pub max_streams: usize,
 }
 
 impl Assembler {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            streams: HashMap::new(),
+            dropped_incomplete: 0,
+            frames: 0,
+            max_streams: 8,
+        }
     }
 
     pub fn push(&mut self, h: Header, payload: &[u8]) -> Option<ReassembledFrame> {
-        match self.cur_seq {
+        let limit = self.max_streams.max(1);
+        if !self.streams.contains_key(&h.stream) {
+            if self.streams.len() >= limit {
+                // 淘汰最旧的一条流（序号最小），避免被恶意 stream_id 撑爆
+                if let Some(k) = self
+                    .streams
+                    .iter()
+                    .min_by_key(|(_, s)| s.cur_seq.unwrap_or(u32::MAX))
+                    .map(|(k, _)| *k)
+                {
+                    self.streams.remove(&k);
+                }
+            }
+            self.streams.insert(h.stream, StreamState::default());
+        }
+
+        let st = self.streams.get_mut(&h.stream)?;
+
+        match st.cur_seq {
             Some(cur) if h.seq < cur => return None, // 迟到的旧帧，丢
             Some(cur) if h.seq > cur => {
-                // 换帧了，之前没凑齐的作废
-                if !self.parts.is_empty() {
+                if !st.parts.is_empty() {
                     self.dropped_incomplete += 1;
                 }
-                self.parts.clear();
+                st.parts.clear();
             }
             _ => {}
         }
 
-        if self.cur_seq != Some(h.seq) {
-            self.cur_seq = Some(h.seq);
-            self.frag_cnt = h.frag_cnt;
-            self.keyframe = h.keyframe();
-            self.ts_us = h.ts_us;
-            self.parts.clear();
+        if st.cur_seq != Some(h.seq) {
+            st.cur_seq = Some(h.seq);
+            st.frag_cnt = h.frag_cnt;
+            st.keyframe = h.keyframe();
+            st.ts_us = h.ts_us;
+            st.parts.clear();
         }
 
-        self.parts.insert(h.frag_idx, payload.to_vec());
-        if self.parts.len() < self.frag_cnt as usize {
+        st.parts.insert(h.frag_idx, payload.to_vec());
+        if st.parts.len() < st.frag_cnt as usize {
             return None;
         }
 
         let mut data = Vec::new();
-        for i in 0..self.frag_cnt {
-            match self.parts.get(&i) {
+        for i in 0..st.frag_cnt {
+            match st.parts.get(&i) {
                 Some(p) => data.extend_from_slice(p),
                 None => {
                     self.dropped_incomplete += 1;
-                    self.parts.clear();
+                    st.parts.clear();
                     return None;
                 }
             }
         }
-        self.parts.clear();
+        st.parts.clear();
         self.frames += 1;
         Some(ReassembledFrame {
+            stream: h.stream,
             seq: h.seq,
-            keyframe: self.keyframe,
+            keyframe: st.keyframe,
             data,
-            ts_us: self.ts_us,
+            ts_us: st.ts_us,
         })
     }
 }
@@ -708,6 +743,7 @@ impl UdpReceiver {
                     }
                     let ts = u64::from_le_bytes(pt[..8].try_into().unwrap_or([0; 8]));
                     return Ok(Some(ReassembledFrame {
+                        stream: f.stream,
                         seq: f.seq,
                         keyframe: f.keyframe,
                         data: pt[8..].to_vec(),
@@ -826,6 +862,64 @@ mod secure_tests {
                 Err(e) => panic!("recv error: {e}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mux_tests {
+    use super::*;
+
+    fn pkt(stream: u16, seq: u32, idx: u16, cnt: u16, payload: &[u8]) -> (Header, Vec<u8>) {
+        let h = Header::new(seq, idx, cnt, false, idx + 1 == cnt, payload.len(), 0)
+            .with_stream(stream);
+        (h, payload.to_vec())
+    }
+
+    #[test]
+    fn streams_do_not_block_each_other() {
+        let mut a = Assembler::new();
+
+        // 视频流：2 个分片；音频流：1 个分片
+        let (v0, p0) = pkt(STREAM_VIDEO, 1, 0, 2, b"video-part-0");
+        let (a0, q0) = pkt(STREAM_AUDIO, 1, 0, 1, b"audio-frame");
+
+        // 交错到达：视频只来一半，音频完整
+        assert!(a.push(v0, &p0).is_none(), "视频还没齐");
+        let audio = a.push(a0, &q0).expect("音频应当立刻重组出来");
+        assert_eq!(audio.stream, STREAM_AUDIO);
+        assert_eq!(audio.data, b"audio-frame");
+
+        // 视频的另一半到了，视频也能出来，且不受音频影响
+        let (v1, p1) = pkt(STREAM_VIDEO, 1, 1, 2, b"-part-1");
+        let video = a.push(v1, &p1).expect("视频应当重组出来");
+        assert_eq!(video.stream, STREAM_VIDEO);
+        assert_eq!(video.data, b"video-part-0-part-1");
+    }
+
+    #[test]
+    fn dropped_fragment_only_affects_its_own_stream() {
+        let mut a = Assembler::new();
+
+        // 视频流先来一片（后续会缺片）
+        let (v0, p0) = pkt(STREAM_VIDEO, 5, 0, 2, b"orphan");
+        assert!(a.push(v0, &p0).is_none());
+
+        // 音频流照常完整到达
+        let (a0, q0) = pkt(STREAM_AUDIO, 9, 0, 1, b"sound");
+        let f = a.push(a0, &q0).expect("音频不应被视频的缺片拖住");
+        assert_eq!(f.stream, STREAM_AUDIO);
+        assert_eq!(f.data, b"sound");
+    }
+
+    #[test]
+    fn stream_count_is_bounded() {
+        let mut a = Assembler::new();
+        a.max_streams = 2;
+        for s in 0..5u16 {
+            let (h, p) = pkt(s, 1, 0, 1, b"x");
+            let _ = a.push(h, &p);
+        }
+        assert!(a.streams.len() <= 2, "流数量必须有上限，防止被伪造 stream_id 撑爆");
     }
 }
 
