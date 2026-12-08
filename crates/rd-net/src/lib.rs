@@ -114,6 +114,12 @@ pub const FLAG_LAST: u8 = 0b0000_0010;
 /// 该帧的 payload 是密文（见 crate::crypto）
 pub const FLAG_ENCRYPTED: u8 = 0b0000_0100;
 
+/// 流编号常量（见 issue #22）
+pub const STREAM_VIDEO: u16 = 0;
+pub const STREAM_AUDIO: u16 = 1;
+pub const STREAM_INPUT: u16 = 2;
+pub const STREAM_FILE: u16 = 3;
+
 /// 控制包加密封装的前缀字节（明文控制包不会以它开头）
 pub const ENC_MAGIC: u8 = 0x45;
 /// 控制包信封头长度：1 字节 magic + 8 字节计数器
@@ -128,6 +134,9 @@ pub struct Header {
     pub payload_len: u16,
     /// 发送时刻（Unix 微秒）。同机测试可直接算单向延迟。
     pub ts_us: u64,
+    /// 流编号：0=视频（默认），1=音频，2=输入，3=文件。
+    /// 占用原本空着的 14..16 字节，旧包该处为 0，天然兼容成视频流。
+    pub stream: u16,
 }
 
 impl Header {
@@ -154,7 +163,14 @@ impl Header {
             frag_cnt,
             payload_len: len as u16,
             ts_us,
+            stream: STREAM_VIDEO,
         }
+    }
+
+    /// 指定流编号（链式调用）
+    pub fn with_stream(mut self, stream: u16) -> Self {
+        self.stream = stream;
+        self
     }
 
     pub fn keyframe(&self) -> bool {
@@ -176,6 +192,7 @@ impl Header {
         b[8..10].copy_from_slice(&self.frag_idx.to_be_bytes());
         b[10..12].copy_from_slice(&self.frag_cnt.to_be_bytes());
         b[12..14].copy_from_slice(&self.payload_len.to_be_bytes());
+        b[14..16].copy_from_slice(&self.stream.to_be_bytes());
         b[16..24].copy_from_slice(&self.ts_us.to_be_bytes());
         b
     }
@@ -193,6 +210,7 @@ impl Header {
             frag_idx: u16::from_be_bytes([b[8], b[9]]),
             frag_cnt: u16::from_be_bytes([b[10], b[11]]),
             payload_len: u16::from_be_bytes([b[12], b[13]]),
+            stream: u16::from_be_bytes([b[14], b[15]]),
             ts_us: u64::from_be_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
         })
     }
@@ -814,6 +832,21 @@ mod secure_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_stream_field_roundtrip_and_backward_compat() {
+        // 指定流编号
+        let h = Header::new(7, 0, 1, false, true, 100, 12345).with_stream(STREAM_AUDIO);
+        let bytes = h.to_bytes();
+        let back = Header::parse(&bytes).expect("parse");
+        assert_eq!(back.stream, STREAM_AUDIO);
+
+        // 旧包：14..16 恒为 0 → 解析成视频流（向后兼容）
+        let mut old = Header::new(7, 0, 1, false, true, 100, 12345).to_bytes();
+        old[14] = 0;
+        old[15] = 0;
+        assert_eq!(Header::parse(&old).unwrap().stream, STREAM_VIDEO);
+    }
 
     #[test]
     fn header_roundtrip() {
