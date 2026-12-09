@@ -281,6 +281,11 @@ impl Player {
     ///
     /// 濞夈劍鍓伴敍姝皃enh264 韫囧懘銆?*娑撯偓娑?NAL 娑撯偓娑?NAL 閸︽澘鏉?*閿涘本鏆ｅ▓?Annex-B 娑撯偓濞嗏€虫澓鏉╂稑骞撴导姘Г
     /// dsRefLost/dsNoParamSets閵?
+    /// 窗口句柄（自检与嵌入验证用）
+    pub fn hwnd_isize(&self) -> isize {
+        self.hwnd.0 as isize
+    }
+
     pub fn feed(&mut self, annexb: &[u8]) -> Result<bool, String> {
         let mut painted = false;
 
@@ -861,4 +866,76 @@ fn build_scaled_yuv<T: YUVSource>(
         }
     }
     (cw as i32, chh as i32, fw, fh)
+}
+/// 自检：验证播放器能以子窗口形式嵌入，并且真的可见。
+///
+/// 之前只能用外部脚本验证，两次把脚本挂死（消息循环/子进程），
+/// 所以把它做成程序内的检查，随时可跑。
+pub fn selftest_embed() -> Result<String, String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetClientRect, GetParent, IsWindowVisible, ShowWindow,
+        CS_HREDRAW, CS_VREDRAW, IDC_ARROW, SW_SHOW, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+
+    unsafe {
+        let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        let class = w!("remodedesk-host-test");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(def_wndproc),
+            hInstance: hinst.into(),
+            hCursor: windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let host = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            w!("remodedesk selftest host"),
+            WS_OVERLAPPEDWINDOW,
+            100,
+            100,
+            640,
+            480,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .map_err(|e| format!("创建宿主窗口失败: {e}"))?;
+        ShowWindow(host, SW_SHOW);
+
+        let player = Player::open_with_parent("remodedesk selftest", Some(host.0 as isize))?;
+        let child = player.hwnd_isize();
+        let child_hwnd = windows::Win32::Foundation::HWND(child as *mut core::ffi::c_void);
+
+        let parent_ok = GetParent(child_hwnd).map(|p| p == host).unwrap_or(false);
+        let visible = IsWindowVisible(child_hwnd).as_bool();
+
+        let mut rc = windows::Win32::Foundation::RECT::default();
+        let size_ok = GetClientRect(host, &mut rc).is_ok()
+            && {
+                let mut cr = windows::Win32::Foundation::RECT::default();
+                windows::Win32::UI::WindowsAndMessaging::GetWindowRect(child_hwnd, &mut cr).is_ok()
+                    && (cr.right - cr.left) <= (rc.right - rc.left)
+            };
+
+        let _ = DestroyWindow(host);
+
+        Ok(format!(
+            "宿主={:?} 子窗口={:#x} 父关系={} 可见={} 尺寸不溢出={}",
+            host, child, parent_ok, visible, size_ok
+        ))
+    }
+}
+/// 自检宿主窗口用的默认窗口过程（DefWindowProcW 需要 extern "system" 签名）
+unsafe extern "system" fn def_wndproc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wp: windows::Win32::Foundation::WPARAM,
+    lp: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wp, lp)
 }

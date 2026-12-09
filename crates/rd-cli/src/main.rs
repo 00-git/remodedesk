@@ -461,6 +461,17 @@ fn main() -> std::process::ExitCode {
             println!("输出样本帧: {}", down.out_frames);
             std::process::ExitCode::SUCCESS
         }
+        "uitest" => {
+            println!("=== 视频嵌入自检 ===");
+            match rd_win::player::selftest_embed() {
+                Ok(s) => println!("{s}"),
+                Err(e) => {
+                    eprintln!("失败: {e}");
+                    return std::process::ExitCode::from(1);
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
         "play" => {
             let port = std::env::args()
                 .nth(2)
