@@ -91,6 +91,8 @@ RUSTFLAGS=-C target-feature=+crt-static cargo build --release
 | `rd trust add <公钥hex> [备注名]` | 手动授权一台设备 |
 | `rd trust rm <九位码>` | 撤销授权 |
 | `rd crypto` | 握手与加密自检（真实运算，含吞吐） |
+| `rd audio-test` | 系统声音采集测试（WASAPI loopback，3 秒） |
+| `rd gui` | 主窗口（识别码、连接表单） |
 | `rd punch <port> [peer]` | NAT 打洞 |
 | `rd drivers` | 检测第三方驱动 |
 | `rd bench-enc2 [nv12]` | 编码性能基准（合成运动画面） |

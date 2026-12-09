@@ -376,6 +376,67 @@ fn main() -> std::process::ExitCode {
 
             std::process::ExitCode::SUCCESS
         }
+        "gui" => {
+            let id = match rd_core::identity::Identity::load_or_create() {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("读取身份失败: {e}");
+                    return std::process::ExitCode::from(1);
+                }
+            };
+            println!("GUI 启动，本机识别码 {}", id.device_id());
+            if let Err(e) = rd_win::gui::run(id.device_id()) {
+                eprintln!("窗口创建失败: {e}");
+                return std::process::ExitCode::from(1);
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        "audio-test" => {
+            println!("=== 系统声音采集测试 ===");
+            let mut cap = match rd_win::audio::LoopbackCapture::open() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("打开采集失败: {e}");
+                    return std::process::ExitCode::from(1);
+                }
+            };
+            println!("格式: {}", cap.format.describe());
+            if let Err(e) = cap.start() {
+                eprintln!("{e}");
+                return std::process::ExitCode::from(1);
+            }
+            let mut total = 0usize;
+            let mut peak_all = 0f32;
+            let mut rms_all = 0f32;
+            let mut frames = 0;
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_secs() < 3 {
+                match cap.read() {
+                    Ok(pcm) => {
+                        if pcm.is_empty() {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            continue;
+                        }
+                        total += pcm.len();
+                        let (p, r) = rd_win::audio::levels(&pcm, cap.format.bits);
+                        peak_all = peak_all.max(p);
+                        rms_all = rms_all.max(r);
+                        frames += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("读取失败: {e}");
+                        break;
+                    }
+                }
+            }
+            cap.stop();
+            let secs = t0.elapsed().as_secs_f64();
+            let bytes_per_sec = total as f64 / secs;
+            println!("采到 {} 字节 / {:.1} 秒 = {:.1} KB/s", total, secs, bytes_per_sec / 1024.0);
+            println!("码率约 {:.0} kbps", bytes_per_sec * 8.0 / 1000.0);
+            println!("块数 {}，峰值 {:.1}%，RMS {:.1}%", frames, peak_all * 100.0, rms_all * 100.0);
+            std::process::ExitCode::SUCCESS
+        }
         "play" => {
             let port = std::env::args()
                 .nth(2)

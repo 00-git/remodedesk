@@ -1,0 +1,266 @@
+//! 极简主窗口（原生 Win32，不引入 any GUI 框架）。
+//!
+//! 第一版只做"启动器"：显示本机识别码，输入对方地址和配对码，
+//! 点按钮起一个子进程（被控端 `rd send` / 控制端 `rd play`）。
+//! 视频仍然是独立窗口，由播放器自己创建——这样 UI 和串流互不阻塞。
+//!
+//! 为什么不用 egui/tauri：本项目要求单文件零依赖，原生控件最省心，
+//! 也不需要额外几十个 crate 和 WebView2。
+
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const ID_ADDR: usize = 1001;
+const ID_CODE: usize = 1002;
+const ID_BTN_CONNECT: usize = 1003;
+const ID_BTN_HOST: usize = 1004;
+const ID_LOG: usize = 1005;
+const ID_IDCODE: usize = 1006;
+
+struct Ctx {
+    hwnd: HWND,
+    device_id: String,
+}
+
+static mut CTX: Option<Ctx> = None;
+
+/// 打开主窗口，阻塞到用户关闭。
+pub fn run(device_id: String) -> Result<()> {
+    unsafe {
+        let hinst = GetModuleHandleW(None)?;
+        let class = w!("remodedesk_main");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: class,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: windows::Win32::Graphics::Gdi::CreateSolidBrush(
+                windows::Win32::Foundation::COLORREF(0x00F5F5F5),
+            ),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class,
+            w!("remodedesk"),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            520,
+            420,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )?;
+
+        CTX = Some(Ctx {
+            hwnd,
+            device_id: device_id.clone(),
+        });
+
+        // ---- 控件 ----
+        make_static(hwnd, 16, 16, 480, 22, &format!("本机识别码：{device_id}"), ID_IDCODE);
+        make_static(hwnd, 16, 52, 80, 22, "对方地址：", 0);
+        make_edit(hwnd, 100, 50, 380, 26, ID_ADDR, "127.0.0.1:9000");
+        make_static(hwnd, 16, 88, 80, 22, "配对码：", 0);
+        make_edit(hwnd, 100, 86, 120, 26, ID_CODE, "");
+
+        make_button(hwnd, 16, 128, 140, 34, "连接对方", ID_BTN_CONNECT);
+        make_button(hwnd, 172, 128, 140, 34, "允许被控", ID_BTN_HOST);
+
+        make_log(hwnd, 16, 176, 470, 190);
+
+        ShowWindow(hwnd, SW_SHOW);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
+unsafe fn make_static(parent: HWND, x: i32, y: i32, w: i32, h: i32, text: &str, id: usize) {
+    let wide = to_wide(text);
+    CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        w!("STATIC"),
+        PCWSTR(wide.as_ptr()),
+        WS_CHILD | WS_VISIBLE,
+        x,
+        y,
+        w,
+        h,
+        Some(parent),
+        Some(HMENU(id as *mut _)),
+        Some(HINSTANCE(
+            GetModuleHandleW(None).map(|m| m.0).unwrap_or(std::ptr::null_mut()),
+        )),
+        None,
+    )
+    .ok();
+}
+
+unsafe fn make_edit(parent: HWND, x: i32, y: i32, w: i32, h: i32, id: usize, text: &str) {
+    let wide = to_wide(text);
+    CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        w!("EDIT"),
+        PCWSTR(wide.as_ptr()),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(0x0004), // ES_AUTOHSCROLL
+        x,
+        y,
+        w,
+        h,
+        Some(parent),
+        Some(HMENU(id as *mut _)),
+        Some(HINSTANCE(
+            GetModuleHandleW(None).map(|m| m.0).unwrap_or(std::ptr::null_mut()),
+        )),
+        None,
+    )
+    .ok();
+}
+
+unsafe fn make_log(parent: HWND, x: i32, y: i32, w: i32, h: i32) {
+    CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        w!("EDIT"),
+        w!(""),
+        WS_CHILD
+            | WS_VISIBLE
+            | WINDOW_STYLE(0x0004) // ES_MULTILINE
+            | WINDOW_STYLE(0x0008) // ES_AUTOVSCROLL
+            | WINDOW_STYLE(0x0800), // ES_READONLY
+        x,
+        y,
+        w,
+        h,
+        Some(parent),
+        Some(HMENU(ID_LOG as *mut _)),
+        Some(HINSTANCE(
+            GetModuleHandleW(None).map(|m| m.0).unwrap_or(std::ptr::null_mut()),
+        )),
+        None,
+    )
+    .ok();
+}
+
+unsafe fn make_button(parent: HWND, x: i32, y: i32, w: i32, h: i32, text: &str, id: usize) {
+    let wide = to_wide(text);
+    CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        w!("BUTTON"),
+        PCWSTR(wide.as_ptr()),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(0x0000_0001), // BS_DEFPUSHBUTTON
+        x,
+        y,
+        w,
+        h,
+        Some(parent),
+        Some(HMENU(id as *mut _)),
+        Some(HINSTANCE(
+            GetModuleHandleW(None).map(|m| m.0).unwrap_or(std::ptr::null_mut()),
+        )),
+        None,
+    )
+    .ok();
+}
+
+unsafe fn get_text(hwnd: HWND, id: usize) -> String {
+    let h = GetDlgItem(Some(hwnd), id as i32).unwrap_or_default();
+    let mut buf = [0u16; 512];
+    let n = GetWindowTextW(h, &mut buf);
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+unsafe fn append_log(hwnd: HWND, line: &str) {
+    let h = match GetDlgItem(Some(hwnd), ID_LOG as i32) {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    let mut cur = [0u16; 8192];
+    let n = GetWindowTextW(h, &mut cur);
+    let mut text = String::from_utf16_lossy(&cur[..n as usize]);
+    if !text.is_empty() {
+        text.push_str("\r\n");
+    }
+    text.push_str(line);
+    let wide = to_wide(&text);
+    SetWindowTextW(h, PCWSTR(wide.as_ptr())).ok();
+    // 滚到底
+    SendMessageW(h, 0x0115, Some(WPARAM(0)), Some(LPARAM(-1)));
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let id = wparam.0 & 0xffff;
+            match id {
+                ID_BTN_CONNECT => {
+                    let addr = get_text(hwnd, ID_ADDR);
+                    let code = get_text(hwnd, ID_CODE);
+                    if addr.trim().is_empty() {
+                        append_log(hwnd, "请先填对方地址，例如 192.168.1.10:9000");
+                        return LRESULT(0);
+                    }
+                    let mut args = vec![
+                        "send".to_string(),
+                        addr.trim().to_string(),
+                        "--secure".to_string(),
+                    ];
+                    if !code.trim().is_empty() {
+                        args.push("--code".to_string());
+                        args.push(code.trim().to_string());
+                    }
+                    spawn_self(&args, hwnd);
+                }
+                ID_BTN_HOST => {
+                    let code = get_text(hwnd, ID_CODE);
+                    let port = get_text(hwnd, ID_ADDR);
+                    let port = if port.contains(':') {
+                        port.rsplit(':').next().unwrap_or("9000").to_string()
+                    } else if port.trim().is_empty() {
+                        "9000".to_string()
+                    } else {
+                        port.trim().to_string()
+                    };
+                    let mut args = vec!["play".to_string(), port, "--secure".to_string()];
+                    if !code.trim().is_empty() {
+                        args.push("--code".to_string());
+                        args.push(code.trim().to_string());
+                    }
+                    spawn_self(&args, hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn spawn_self(args: &[String], hwnd: HWND) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("rd.exe"));
+    match std::process::Command::new(&exe).args(args).spawn() {
+        Ok(child) => {
+            append_log(hwnd, &format!("已启动：rd {} (pid {})", args.join(" "), child.id()));
+        }
+        Err(e) => {
+            append_log(hwnd, &format!("启动失败：{e}"));
+        }
+    }
+}

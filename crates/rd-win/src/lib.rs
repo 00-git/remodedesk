@@ -8,6 +8,10 @@ pub mod player;
 pub mod mfenc;
 pub mod nv12;
 #[cfg(windows)]
+pub mod audio;
+#[cfg(windows)]
+pub mod gui;
+#[cfg(windows)]
 pub mod drivers;
 #[cfg(windows)]
 pub mod vconv;
