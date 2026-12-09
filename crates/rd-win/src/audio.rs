@@ -191,3 +191,79 @@ pub fn levels(pcm: &[u8], bits: u16) -> (f32, f32) {
         _ => (0.0, 0.0),
     }
 }
+
+/// 32 位浮点 → 16 位整数 + 降采样（box 滤波），把混音格式转成能传输的格式。
+///
+/// 默认设备常见 192kHz/32bit/2ch（约 10.7 Mbps），转成 48kHz/16bit/2ch
+/// 只有 1.5 Mbps，局域网直接就能传，不压缩也不心疼。
+pub struct Downsampler {
+    in_rate: u32,
+    out_rate: u32,
+    channels: usize,
+    acc: Vec<f64>,
+    count: u32,
+    phase: u32,
+    /// 转换后累计输出样本帧数（用来算实际输出速率）
+    pub out_frames: u64,
+}
+
+impl Downsampler {
+    pub fn new(in_rate: u32, out_rate: u32, channels: u16) -> Self {
+        Self {
+            in_rate: in_rate.max(1),
+            out_rate: out_rate.max(1),
+            channels: channels.max(1) as usize,
+            acc: vec![0.0; channels.max(1) as usize],
+            count: 0,
+            phase: 0,
+            out_frames: 0,
+        }
+    }
+
+    pub fn output_rate(&self) -> u32 {
+        self.out_rate
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// 输入一段 32 位浮点交织 PCM，输出 16 位整数的交织 PCM
+    pub fn push_f32(&mut self, input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(input.len() / 8);
+        let ch = self.channels;
+        let frame_bytes = ch * 4;
+        let frames = input.len() / frame_bytes;
+        for i in 0..frames {
+            let base = i * frame_bytes;
+            for c in 0..ch {
+                let off = base + c * 4;
+                let v = f32::from_le_bytes([
+                    input[off],
+                    input[off + 1],
+                    input[off + 2],
+                    input[off + 3],
+                ]);
+                self.acc[c] += if v.is_finite() { v as f64 } else { 0.0 };
+            }
+            self.count += 1;
+            self.phase += self.out_rate;
+            if self.phase >= self.in_rate {
+                self.phase -= self.in_rate;
+                // box 平均：简单但足以抗混叠（192k→48k 是 4:1）
+                let n = self.count as f64;
+                for c in 0..ch {
+                    let avg = self.acc[c] / n;
+                    let s = (avg.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    out.extend_from_slice(&s.to_le_bytes());
+                }
+                for c in 0..ch {
+                    self.acc[c] = 0.0;
+                }
+                self.count = 0;
+                self.out_frames += 1;
+            }
+        }
+        out
+    }
+}

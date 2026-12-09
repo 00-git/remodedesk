@@ -405,9 +405,21 @@ fn main() -> std::process::ExitCode {
                 eprintln!("{e}");
                 return std::process::ExitCode::from(1);
             }
+            let mut down = rd_win::audio::Downsampler::new(
+                cap.format.sample_rate,
+                48000,
+                cap.format.channels,
+            );
+            println!(
+                "转换目标: 48000 Hz / 16 bit / {} 声道",
+                down.channels()
+            );
             let mut total = 0usize;
+            let mut conv_total = 0usize;
             let mut peak_all = 0f32;
             let mut rms_all = 0f32;
+            let mut conv_peak = 0f32;
+            let mut conv_rms = 0f32;
             let mut frames = 0;
             let t0 = std::time::Instant::now();
             while t0.elapsed().as_secs() < 3 {
@@ -421,6 +433,12 @@ fn main() -> std::process::ExitCode {
                         let (p, r) = rd_win::audio::levels(&pcm, cap.format.bits);
                         peak_all = peak_all.max(p);
                         rms_all = rms_all.max(r);
+                        // 转成 48k/16bit
+                        let conv = down.push_f32(&pcm);
+                        conv_total += conv.len();
+                        let (cp, cr) = rd_win::audio::levels(&conv, 16);
+                        conv_peak = conv_peak.max(cp);
+                        conv_rms = conv_rms.max(cr);
                         frames += 1;
                     }
                     Err(e) => {
@@ -435,6 +453,12 @@ fn main() -> std::process::ExitCode {
             println!("采到 {} 字节 / {:.1} 秒 = {:.1} KB/s", total, secs, bytes_per_sec / 1024.0);
             println!("码率约 {:.0} kbps", bytes_per_sec * 8.0 / 1000.0);
             println!("块数 {}，峰值 {:.1}%，RMS {:.1}%", frames, peak_all * 100.0, rms_all * 100.0);
+            let conv_bps = conv_total as f64 / secs;
+            println!();
+            println!("=== 转换后（48kHz/16bit）===");
+            println!("{} 字节 = {:.0} kbps", conv_total, conv_bps * 8.0 / 1000.0);
+            println!("峰值 {:.1}%，RMS {:.1}%", conv_peak * 100.0, conv_rms * 100.0);
+            println!("输出样本帧: {}", down.out_frames);
             std::process::ExitCode::SUCCESS
         }
         "play" => {
