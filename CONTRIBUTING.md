@@ -1,0 +1,79 @@
+# 分支与提交规范
+
+## 分支模型
+
+```
+main        只放发布版本。任何提交进 main 都必须来自 develop 的合并（打 tag）
+ ↑
+develop     集成分支。功能分支都并到这里，CI 全绿才允许合并
+ ↑
+feature/*   一个工单一条分支，从 develop 切出，完成后 PR 回 develop
+```
+
+### 分支命名
+
+| 前缀 | 用途 | 例子 |
+| --- | --- | --- |
+| `feature/` | 新功能 | `feature/audio-transport` |
+| `fix/` | 缺陷修复 | `fix/idle-screen-black` |
+| `perf/` | 性能优化 | `perf/nvenc-register-cache` |
+| `docs/` | 文档 | `docs/contributing` |
+
+分支名带上工单号更利于回溯：`feature/22-audio-transport`。
+
+### 合并规则
+
+- `feature/*` → `develop`：**用 PR**，不要直接 push
+- `develop` → `main`：**只在发版时**，用 PR + tag
+- 禁止直接往 `main` 提交
+
+## 提交信息
+
+采用 Conventional Commits：
+
+```
+<type>(<scope>): <一句话说明>
+
+<可选：为什么这么改，尤其是取舍>
+```
+
+type：`feat` / `fix` / `perf` / `refactor` / `test` / `docs` / `chore` / `build`
+scope：`core` / `net` / `win` / `cli` / `audio` / `gui` / `ci` / `driver`
+
+### 硬性要求
+
+1. **一个提交只做一件事**。功能和格式化分开，重构和修 bug 分开。
+2. **不要把多个模块混进一个提交**。反面例子：`3e613c4` 同时加了音频采集和 GUI 骨架。
+3. 提交信息里写清"为什么"，代码本身只说明"做了什么"。
+4. 涉及安全性质的改动（加密、认证、nonce、权限）必须在正文里单独说明。
+
+## 回溯约定
+
+历史里程碑用 tag 标记，不重写提交历史：
+
+```
+git tag -l                 # 查看里程碑
+git show m1-security-complete
+```
+
+| 标签 | 含义 |
+| --- | --- |
+| `m1-security-complete` | 身份/授权/握手/加密/权限完成 |
+| `m2-multiplexing` | 多路复用协议层完成 |
+| `audio-capture` | 音频采集与重采样完成 |
+| `v0.1.0-alpha` | 加密连接可用（音频未接通） |
+
+## 发布流程
+
+```bash
+# 1. develop 上验证
+git checkout develop && cargo test --release --workspace
+
+# 2. 合并到 main（PR）
+gh pr create --base main --head develop --title "release: v0.x.x"
+
+# 3. 打标签，CI 自动构建
+git tag v0.x.x && git push origin v0.x.x
+```
+
+发布产物由 GitHub Actions 的 `release` 工作流生成（MSVC + 静态 CRT，单文件零依赖）。
