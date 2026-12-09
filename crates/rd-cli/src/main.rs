@@ -627,6 +627,21 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn s
     let mut allow_input = true;
     let mut inputs_denied = 0u64;
 
+    // 音频采集：起一个线程抓系统声音，主循环负责发（socket 不能跨线程抢）
+    let mut audio_seq = 0u32;
+    let audio_q: Option<std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>> =
+        if std::env::args().any(|a| a == "--audio") {
+            let q = std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::<Vec<u8>>::new(),
+            ));
+            let q2 = q.clone();
+            std::thread::spawn(move || audio_capture_thread(q2));
+            println!("音频          已开始采集系统声音（48kHz/16bit/2ch，20ms/块）");
+            Some(q)
+        } else {
+            None
+        };
+
     if std::env::args().any(|a| a == "--secure") {
         let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
         println!("本机识别码    {}", id.device_id());
@@ -767,6 +782,30 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn s
                     + std::time::Duration::from_millis(1000 / target_fps.max(10)),
             );
             last_key = kf;
+            // 音频：把采集线程攒好的块发出去（每轮最多 4 块，别饿着视频）
+            if let Some(q) = &audio_q {
+                for _ in 0..4 {
+                    let chunk = {
+                        let mut g = q.lock().unwrap();
+                        g.pop_front()
+                    };
+                    let Some(chunk) = chunk else { break };
+                    if let Err(e) = net.send_stream(
+                        rd_net::STREAM_AUDIO,
+                        audio_seq,
+                        false,
+                        &chunk,
+                        rd_net::now_us(),
+                    ) {
+                        eprintln!("  音频发送失败: {e}");
+                        break;
+                    }
+                    audio_seq += 1;
+                    if audio_seq % 100 == 0 {
+                        println!("  音频 已发送 {} 块", audio_seq);
+                    }
+                }
+            }
             packets += np as u64;
             n += 1;
             bytes += last_len;
@@ -927,6 +966,31 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let mut player = rd_win::player::Player::open("remodedesk — 远端桌面")?;
 
     println!("playing udp/{port} — Esc 退出");
+    let mut audio_play: Option<rd_win::audio::Renderer> =
+        if std::env::args().any(|a| a == "--audio") {
+            match rd_win::audio::Renderer::open(48000, 2) {
+                Ok(mut r) => match r.start() {
+                    Ok(()) => {
+                        println!("音频          已打开播放设备 {}", r.format.describe());
+                        Some(r)
+                    }
+                    Err(e) => {
+                        eprintln!("音频播放启动失败: {e}");
+                        None
+                    }
+                },
+                Err(e) => {
+                    eprintln!("音频播放打开失败: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    let mut audio_pending: Vec<u8> = Vec::new();
+    let mut audio_frames = 0u64;
+    let mut audio_played = 0usize;
+    let mut audio_dropped = 0usize;
     let mut synced = false;
     let mut last_req = std::time::Instant::now();
     let mut lat_sum = 0f64;
@@ -1034,6 +1098,25 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         }
         match rx.recv_frame()? {
             Some(f) => {
+                // 非视频流（音频等）先丢掉：播放器还不认识它们，
+                // 但如果当成视频帧喂给解码器会直接花屏/报错。
+                if f.stream == rd_net::STREAM_AUDIO {
+                    if audio_play.is_some() {
+                        audio_pending.extend_from_slice(&f.data);
+                        // 积压超过 1 秒就丢掉最旧的，宁可断一下，也不要越听越慢
+                        const MAX_AUDIO: usize = 48_000 * 4; // 48kHz × 2ch × 2B
+                        if audio_pending.len() > MAX_AUDIO {
+                            let cut = audio_pending.len() - MAX_AUDIO / 2;
+                            audio_pending.drain(..cut);
+                            audio_dropped += cut;
+                        }
+                    }
+                    audio_frames += 1;
+                    continue;
+                }
+                if f.stream != rd_net::STREAM_VIDEO {
+                    continue; // 其它流暂不支持
+                }
                 if !synced {
                     if !f.keyframe {
                         continue;
@@ -1078,6 +1161,25 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                 let errs_before = player.decode_errors;
                 let t0 = std::time::Instant::now();
                 player.feed(&f.data)?;
+                // 顺手把攒下的音频喂给声卡（每帧一次，节奏正好跟视频同步）
+                if let Some(r) = audio_play.as_mut() {
+                    if !audio_pending.is_empty() {
+                        let wrote = r.write(&audio_pending);
+                        if wrote > 0 {
+                            audio_pending.drain(..wrote);
+                            audio_played += wrote;
+                        }
+                        if audio_frames > 0 && audio_frames % 100 == 0 {
+                            println!(
+                                "  音频 收到 {} 块，已播放 {} KB，丢弃 {} KB，排队 {} KB",
+                                audio_frames,
+                                audio_played / 1024,
+                                audio_dropped / 1024,
+                                audio_pending.len() / 1024
+                            );
+                        }
+                    }
+                }
                 let dec_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 dec_sum += dec_ms;
                 if dec_ms > dec_max {
@@ -1133,6 +1235,7 @@ fn recv(port: u16, path: &str, want: u64) -> Result<(), Box<dyn std::error::Erro
     let mut prev_seq: Option<u32> = None;
     let mut last_frame_at: Option<std::time::Instant> = None;
     let mut keyframes = 0u64;
+    let mut audio_frames = 0u64;
     let mut synced = false; // 收到第一个关键帧之前，写出去也是废的
     let mut printed_first = false;
     let mut last_req = std::time::Instant::now();
@@ -1427,4 +1530,54 @@ fn arg_after(name: &str) -> Option<String> {
         }
     }
     None
+}
+/// 音频采集线程：抓系统声音 → 转 48kHz/16bit → 切成 20ms 的块塞进队列。
+///
+/// 队列有上限：处理不过来就丢最旧的（宁可丢音频，也不要让延迟越积越大）。
+fn audio_capture_thread(q: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>) {
+    use rd_win::audio::{Downsampler, LoopbackCapture};
+
+    let mut cap = match LoopbackCapture::open() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("音频采集打开失败: {e}");
+            return;
+        }
+    };
+    eprintln!(
+        "音频采集格式: {} → 48000 Hz / 16 bit",
+        cap.format.describe()
+    );
+    let mut down = Downsampler::new(cap.format.sample_rate, 48000, cap.format.channels);
+    if let Err(e) = cap.start() {
+        eprintln!("音频采集启动失败: {e}");
+        return;
+    }
+
+    const CHUNK: usize = 3840; // 20ms @ 48kHz/16bit/2ch
+    let mut buf: Vec<u8> = Vec::with_capacity(CHUNK * 2);
+    loop {
+        match cap.read() {
+            Ok(pcm) => {
+                if pcm.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                buf.extend_from_slice(&down.push_f32(&pcm));
+                while buf.len() >= CHUNK {
+                    let rest = buf.split_off(CHUNK);
+                    let chunk = std::mem::replace(&mut buf, rest);
+                    let mut g = q.lock().unwrap();
+                    if g.len() > 15 {
+                        g.pop_front(); // 丢最旧的，防止延迟累积
+                    }
+                    g.push_back(chunk);
+                }
+            }
+            Err(e) => {
+                eprintln!("音频采集出错，停止: {e}");
+                break;
+            }
+        }
+    }
 }

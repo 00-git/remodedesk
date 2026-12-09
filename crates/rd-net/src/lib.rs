@@ -235,11 +235,23 @@ pub fn now_us() -> u64 {
 
 /// 把一帧拆成若干 UDP 包。
 pub fn fragment(seq: u32, keyframe: bool, data: &[u8], ts_us: u64) -> Vec<Vec<u8>> {
-    fragment_with(seq, keyframe, false, data, ts_us)
+    fragment_with(STREAM_VIDEO, seq, keyframe, false, data, ts_us)
+}
+
+/// 按流编号拆分（明文路径，音频/文件用）。
+pub fn fragment_stream(
+    stream: u16,
+    seq: u32,
+    keyframe: bool,
+    data: &[u8],
+    ts_us: u64,
+) -> Vec<Vec<u8>> {
+    fragment_with(stream, seq, keyframe, false, data, ts_us)
 }
 
 /// 同上，但可指定 payload 是否为密文（加密后需要打 FLAG_ENCRYPTED）。
 pub fn fragment_with(
+    stream: u16,
     seq: u32,
     keyframe: bool,
     encrypted: bool,
@@ -261,6 +273,7 @@ pub fn fragment_with(
             chunk.len(),
             ts_us,
         );
+        h.stream = stream;
         if encrypted {
             h.flags |= FLAG_ENCRYPTED;
         }
@@ -440,18 +453,30 @@ impl UdpSender {
         data: &[u8],
         ts_us: u64,
     ) -> io::Result<u32> {
+        self.send_stream(STREAM_VIDEO, seq, keyframe, data, ts_us)
+    }
+
+    /// 往指定流发一帧（音频/文件）。加密时 nonce 用 (stream, seq) 组合。
+    pub fn send_stream(
+        &mut self,
+        stream: u16,
+        seq: u32,
+        keyframe: bool,
+        data: &[u8],
+        ts_us: u64,
+    ) -> io::Result<u32> {
         let packets = match &self.session {
             Some(s) => {
                 // 帧的 payload 整体加密：明文是 [ts_us(8)][data]，nonce 用帧序号
                 let mut plain = Vec::with_capacity(8 + data.len());
                 plain.extend_from_slice(&ts_us.to_le_bytes());
                 plain.extend_from_slice(data);
-                match s.seal_s2c(nonce_seq(STREAM_VIDEO, seq), &plain) {
-                    Some(ct) => fragment_with(seq, keyframe, true, &ct, ts_us),
+                match s.seal_s2c(nonce_seq(stream, seq), &plain) {
+                    Some(ct) => fragment_with(stream, seq, keyframe, true, &ct, ts_us),
                     None => return Ok(0),
                 }
             }
-            None => fragment(seq, keyframe, data, ts_us),
+            None => fragment_stream(stream, seq, keyframe, data, ts_us),
         };
         for p in &packets {
             // socket 是非阻塞的，发送缓冲满时 send 会返回 WouldBlock(10035)。
@@ -849,6 +874,40 @@ mod secure_tests {
         assert_eq!(f.data, payload);
         assert!(f.keyframe);
         assert_eq!(f.ts_us, ts);
+    }
+
+    #[test]
+    fn audio_stream_roundtrip_with_encryption() {
+        let (client_session, host_session) = handshake_pair();
+        let port: u16 = 45994;
+        let mut rx = UdpReceiver::bind(port).expect("bind");
+        rx.set_session(Arc::new(client_session));
+        rx.set_read_timeout_ms(200).expect("timeout");
+
+        let mut tx = UdpSender::connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .expect("connect");
+        tx.set_session(Arc::new(host_session));
+
+        let payload = vec![0xA5u8; 3840];
+        let ts = now_us();
+        tx.send_stream(STREAM_AUDIO, 7, false, &payload, ts)
+            .expect("send");
+
+        let mut got = None;
+        for _ in 0..20 {
+            match rx.recv_frame() {
+                Ok(Some(f)) => {
+                    got = Some(f);
+                    break;
+                }
+                Ok(None) => continue,
+                Err(e) => panic!("recv error: {e}"),
+            }
+        }
+        let f = got.expect("应当收到音频帧");
+        assert_eq!(f.stream, STREAM_AUDIO);
+        assert_eq!(f.seq, 7);
+        assert_eq!(f.data, payload);
     }
 
     #[test]

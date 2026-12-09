@@ -267,3 +267,130 @@ impl Downsampler {
         out
     }
 }
+/// 播放器：把收到的 48kHz/16bit PCM 送到默认播放设备。
+pub struct Renderer {
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    buffer_frames: u32,
+    pub format: AudioFormat,
+    started: bool,
+}
+
+impl Renderer {
+    /// 打开默认播放设备（共享模式，16 位 PCM）
+    pub fn open(sample_rate: u32, channels: u16) -> Result<Self, String> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED)
+                .ok()
+                .map_err(|e| format!("CoInitializeEx: {e}"))?;
+
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(|e| format!("创建设备枚举器失败: {e}"))?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .map_err(|e| format!("没有默认播放设备: {e}"))?;
+            let client: IAudioClient = device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("激活播放客户端失败: {e}"))?;
+
+            let block_align = channels * 2;
+            let wfx = WAVEFORMATEX {
+                wFormatTag: 1, // WAVE_FORMAT_PCM
+                nChannels: channels,
+                nSamplesPerSec: sample_rate,
+                nAvgBytesPerSec: sample_rate * block_align as u32,
+                nBlockAlign: block_align,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            let format = AudioFormat {
+                sample_rate,
+                channels,
+                bits: 16,
+                block_align,
+            };
+
+            // 200ms 缓冲：给网络抖动留余量，同时不至于延迟太高
+            // 共享模式下设备可能只接受它自己的混音格式（实测是 192k/32bit 浮点）。
+            // 打开 AUTOCONVERTPCM 让 WASAPI 帮我们转，省得自己做重采样。
+            const AUTOCONVERTPCM: u32 = 0x8000_0000;
+            const SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUTOCONVERTPCM | SRC_DEFAULT_QUALITY,
+                    2_000_000,
+                    0,
+                    &wfx,
+                    None,
+                )
+                .map_err(|e| format!("初始化播放失败: {e}"))?;
+            let buffer_frames = client
+                .GetBufferSize()
+                .map_err(|e| format!("取缓冲大小失败: {e}"))?;
+            let render: IAudioRenderClient = client
+                .GetService()
+                .map_err(|e| format!("获取渲染接口失败: {e}"))?;
+
+            Ok(Self {
+                client,
+                render,
+                buffer_frames,
+                format,
+                started: false,
+            })
+        }
+    }
+
+    pub fn start(&mut self) -> Result<(), String> {
+        if !self.started {
+            unsafe { self.client.Start() }.map_err(|e| format!("启动播放失败: {e}"))?;
+            self.started = true;
+        }
+        Ok(())
+    }
+
+    /// 当前缓冲里还有多少帧没播
+    pub fn padding(&self) -> u32 {
+        unsafe { self.client.GetCurrentPadding() }.unwrap_or(0)
+    }
+
+    /// 写入 PCM（16 位交织），返回实际写入的字节数
+    pub fn write(&self, pcm: &[u8]) -> usize {
+        let ba = self.format.block_align as usize;
+        let padding = self.padding();
+        let avail_frames = self.buffer_frames.saturating_sub(padding) as usize;
+        if avail_frames == 0 {
+            return 0;
+        }
+        let want_frames = (pcm.len() / ba).min(avail_frames);
+        if want_frames == 0 {
+            return 0;
+        }
+        unsafe {
+            let ptr = match self.render.GetBuffer(want_frames as u32) {
+                Ok(p) => p,
+                Err(_) => return 0,
+            };
+            std::ptr::copy_nonoverlapping(pcm.as_ptr(), ptr, want_frames * ba);
+            if let Err(_e) = self.render.ReleaseBuffer(want_frames as u32, 0) {
+                return 0;
+            }
+        }
+        want_frames * ba
+    }
+
+    pub fn stop(&mut self) {
+        if self.started {
+            unsafe { self.client.Stop() }.ok();
+            self.started = false;
+        }
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
