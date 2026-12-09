@@ -905,6 +905,15 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let mut rx = rd_net::UdpReceiver::bind(port)?;
     rx.set_read_timeout_ms(5)?;
 
+    // 先建窗口再握手：否则 --secure 时会一直等在握手，界面上什么都不出现，
+    // 用户会以为程序卡死。
+    let parent = arg_after("--parent").and_then(|s| s.parse::<isize>().ok());
+    let mut player = if parent.is_some() {
+        rd_win::player::Player::open_with_parent("remodedesk", parent)?
+    } else {
+        rd_win::player::Player::open("remodedesk — 远端桌面")?
+    };
+
     if std::env::args().any(|a| a == "--secure") {
         let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
         let code = arg_after("--code").unwrap_or_else(secure::generate_code);
@@ -923,13 +932,6 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         }
         rx.set_read_timeout_ms(5)?;
     }
-
-    let parent = arg_after("--parent").and_then(|s| s.parse::<isize>().ok());
-    let mut player = if parent.is_some() {
-        rd_win::player::Player::open_with_parent("remodedesk", parent)?
-    } else {
-        rd_win::player::Player::open("remodedesk — 远端桌面")?
-    };
 
     println!("playing udp/{port} — Esc 退出");
     let mut synced = false;

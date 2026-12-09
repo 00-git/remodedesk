@@ -191,6 +191,23 @@ impl Player {
         .map_err(|e| e.to_string())?;
         unsafe { ShowWindow(hwnd, SW_SHOW) };
 
+        // 作为子窗口时铺满父窗口的客户区，否则固定 1280x720 会溢出或留白
+        if let Some(p) = parent {
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetClientRect, SetWindowPos, SWP_NOZORDER,
+                };
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                if GetClientRect(p, &mut rc).is_ok() {
+                    let cw = rc.right - rc.left;
+                    let ch = rc.bottom - rc.top;
+                    if cw > 0 && ch > 0 {
+                        let _ = SetWindowPos(hwnd, None, 0, 0, cw, ch, SWP_NOZORDER);
+                    }
+                }
+            }
+        }
+
         let decoder = Decoder::new().map_err(|e| format!("decoder: {e}"))?;
         // GPU 呈现默认开启（性能优先）：处理从 12ms 降到 6.7ms。
         // 代价是浮层暂时没了（GDI 才能画在窗口上）——RD_GDI=1 可强制走 GDI 版。
