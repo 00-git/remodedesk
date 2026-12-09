@@ -273,6 +273,7 @@ pub fn fragment_with(
             chunk.len(),
             ts_us,
         );
+        h.stream = stream;
         if encrypted {
             h.flags |= FLAG_ENCRYPTED;
         }
@@ -873,6 +874,40 @@ mod secure_tests {
         assert_eq!(f.data, payload);
         assert!(f.keyframe);
         assert_eq!(f.ts_us, ts);
+    }
+
+    #[test]
+    fn audio_stream_roundtrip_with_encryption() {
+        let (client_session, host_session) = handshake_pair();
+        let port: u16 = 45994;
+        let mut rx = UdpReceiver::bind(port).expect("bind");
+        rx.set_session(Arc::new(client_session));
+        rx.set_read_timeout_ms(200).expect("timeout");
+
+        let mut tx = UdpSender::connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .expect("connect");
+        tx.set_session(Arc::new(host_session));
+
+        let payload = vec![0xA5u8; 3840];
+        let ts = now_us();
+        tx.send_stream(STREAM_AUDIO, 7, false, &payload, ts)
+            .expect("send");
+
+        let mut got = None;
+        for _ in 0..20 {
+            match rx.recv_frame() {
+                Ok(Some(f)) => {
+                    got = Some(f);
+                    break;
+                }
+                Ok(None) => continue,
+                Err(e) => panic!("recv error: {e}"),
+            }
+        }
+        let f = got.expect("应当收到音频帧");
+        assert_eq!(f.stream, STREAM_AUDIO);
+        assert_eq!(f.seq, 7);
+        assert_eq!(f.data, payload);
     }
 
     #[test]

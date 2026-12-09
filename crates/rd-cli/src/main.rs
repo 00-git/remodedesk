@@ -801,6 +801,9 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn s
                         break;
                     }
                     audio_seq += 1;
+                    if audio_seq % 100 == 0 {
+                        println!("  音频 已发送 {} 块", audio_seq);
+                    }
                 }
             }
             packets += np as u64;
@@ -963,6 +966,31 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let mut player = rd_win::player::Player::open("remodedesk — 远端桌面")?;
 
     println!("playing udp/{port} — Esc 退出");
+    let mut audio_play: Option<rd_win::audio::Renderer> =
+        if std::env::args().any(|a| a == "--audio") {
+            match rd_win::audio::Renderer::open(48000, 2) {
+                Ok(mut r) => match r.start() {
+                    Ok(()) => {
+                        println!("音频          已打开播放设备 {}", r.format.describe());
+                        Some(r)
+                    }
+                    Err(e) => {
+                        eprintln!("音频播放启动失败: {e}");
+                        None
+                    }
+                },
+                Err(e) => {
+                    eprintln!("音频播放打开失败: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    let mut audio_pending: Vec<u8> = Vec::new();
+    let mut audio_frames = 0u64;
+    let mut audio_played = 0usize;
+    let mut audio_dropped = 0usize;
     let mut synced = false;
     let mut last_req = std::time::Instant::now();
     let mut lat_sum = 0f64;
@@ -1072,8 +1100,22 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
             Some(f) => {
                 // 非视频流（音频等）先丢掉：播放器还不认识它们，
                 // 但如果当成视频帧喂给解码器会直接花屏/报错。
+                if f.stream == rd_net::STREAM_AUDIO {
+                    if audio_play.is_some() {
+                        audio_pending.extend_from_slice(&f.data);
+                        // 积压超过 1 秒就丢掉最旧的，宁可断一下，也不要越听越慢
+                        const MAX_AUDIO: usize = 48_000 * 4; // 48kHz × 2ch × 2B
+                        if audio_pending.len() > MAX_AUDIO {
+                            let cut = audio_pending.len() - MAX_AUDIO / 2;
+                            audio_pending.drain(..cut);
+                            audio_dropped += cut;
+                        }
+                    }
+                    audio_frames += 1;
+                    continue;
+                }
                 if f.stream != rd_net::STREAM_VIDEO {
-                    continue; // 音频流暂未播放，先丢弃
+                    continue; // 其它流暂不支持
                 }
                 if !synced {
                     if !f.keyframe {
@@ -1119,6 +1161,25 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                 let errs_before = player.decode_errors;
                 let t0 = std::time::Instant::now();
                 player.feed(&f.data)?;
+                // 顺手把攒下的音频喂给声卡（每帧一次，节奏正好跟视频同步）
+                if let Some(r) = audio_play.as_mut() {
+                    if !audio_pending.is_empty() {
+                        let wrote = r.write(&audio_pending);
+                        if wrote > 0 {
+                            audio_pending.drain(..wrote);
+                            audio_played += wrote;
+                        }
+                        if audio_frames > 0 && audio_frames % 100 == 0 {
+                            println!(
+                                "  音频 收到 {} 块，已播放 {} KB，丢弃 {} KB，排队 {} KB",
+                                audio_frames,
+                                audio_played / 1024,
+                                audio_dropped / 1024,
+                                audio_pending.len() / 1024
+                            );
+                        }
+                    }
+                }
                 let dec_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 dec_sum += dec_ms;
                 if dec_ms > dec_max {
