@@ -146,6 +146,13 @@ pub struct Player {
 
 impl Player {
     pub fn open(title: &str) -> Result<Self, String> {
+        Self::open_with_parent(title, None)
+    }
+
+    /// 打开播放器窗口；`parent` 非空时作为子窗口嵌进调用方的窗口里。
+    pub fn open_with_parent(title: &str, parent_raw: Option<isize>) -> Result<Self, String> {
+        let parent: Option<windows::Win32::Foundation::HWND> = parent_raw
+            .map(|v| windows::Win32::Foundation::HWND(v as *mut core::ffi::c_void));
         let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
@@ -158,17 +165,24 @@ impl Player {
         unsafe { RegisterClassW(&wc) };
 
         let title_w = windows::core::HSTRING::from(title);
+        // 有父窗口时做成子窗口：跟着父窗口走，不抢焦点
+        let style = if parent.is_some() {
+            windows::Win32::UI::WindowsAndMessaging::WS_CHILD
+                | windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE
+        } else {
+            WS_OVERLAPPEDWINDOW
+        };
         let hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("remodedesk-player"),
                 &title_w,
-                WS_OVERLAPPEDWINDOW,
-                100,
-                100,
+                style,
+                0,
+                0,
                 1280,
                 720,
-                None,
+                parent,
                 None,
                 Some(hinstance.into()),
                 None,

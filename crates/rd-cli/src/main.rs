@@ -924,7 +924,12 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         rx.set_read_timeout_ms(5)?;
     }
 
-    let mut player = rd_win::player::Player::open("remodedesk — 远端桌面")?;
+    let parent = arg_after("--parent").and_then(|s| s.parse::<isize>().ok());
+    let mut player = if parent.is_some() {
+        rd_win::player::Player::open_with_parent("remodedesk", parent)?
+    } else {
+        rd_win::player::Player::open("remodedesk — 远端桌面")?
+    };
 
     println!("playing udp/{port} — Esc 退出");
     let mut synced = false;

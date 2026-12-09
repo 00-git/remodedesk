@@ -17,6 +17,8 @@ const ID_CODE: usize = 1002;
 const ID_BTN_CONNECT: usize = 1003;
 const ID_BTN_HOST: usize = 1004;
 const ID_LOG: usize = 1005;
+/// 视频区：播放器作为子窗口嵌进来
+const ID_VIDEO: usize = 1007;
 const ID_IDCODE: usize = 1006;
 
 struct Ctx {
@@ -25,6 +27,8 @@ struct Ctx {
 }
 
 static mut CTX: Option<Ctx> = None;
+/// 视频子窗口句柄（传给 `rd play --parent`）
+static mut VIDEO_HWND: isize = 0;
 
 /// 打开主窗口，阻塞到用户关闭。
 pub fn run(device_id: String) -> Result<()> {
@@ -70,10 +74,32 @@ pub fn run(device_id: String) -> Result<()> {
         make_static(hwnd, 16, 88, 80, 22, "配对码：", 0);
         make_edit(hwnd, 100, 86, 120, 26, ID_CODE, "");
 
-        make_button(hwnd, 16, 128, 140, 34, "连接对方", ID_BTN_CONNECT);
-        make_button(hwnd, 172, 128, 140, 34, "允许被控", ID_BTN_HOST);
+        make_button(hwnd, 16, 128, 140, 34, "推送给对方", ID_BTN_CONNECT);
+        make_button(hwnd, 172, 128, 140, 34, "接收画面", ID_BTN_HOST);
 
-        make_log(hwnd, 16, 176, 470, 190);
+        // 视频区：播放器以子窗口形式嵌进来，占窗口下半部分
+        let video = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            w!("STATIC"),
+            w!("（连接后这里显示对方画面）"),
+            WS_CHILD | WS_VISIBLE,
+            16,
+            176,
+            486,
+            140,
+            Some(hwnd),
+            Some(HMENU(ID_VIDEO as *mut _)),
+            Some(HINSTANCE(
+                GetModuleHandleW(None)
+                    .map(|m| m.0)
+                    .unwrap_or(std::ptr::null_mut()),
+            )),
+            None,
+        )
+        .ok();
+        VIDEO_HWND = video.map(|v| v.0 as isize).unwrap_or(0);
+
+        make_log(hwnd, 16, 328, 486, 110);
 
         ShowWindow(hwnd, SW_SHOW);
         let mut msg = MSG::default();
@@ -234,7 +260,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     } else {
                         port.trim().to_string()
                     };
-                    let mut args = vec!["play".to_string(), port, "--secure".to_string()];
+                    let mut args = vec![
+                        "play".to_string(),
+                        port,
+                        "--secure".to_string(),
+                        "--audio".to_string(),
+                    ];
+                    // 把视频嵌到主窗口里
+                    let embedded = VIDEO_HWND;
+                    if embedded != 0 {
+                        args.push("--parent".to_string());
+                        args.push(embedded.to_string());
+                    }
                     if !code.trim().is_empty() {
                         args.push("--code".to_string());
                         args.push(code.trim().to_string());
