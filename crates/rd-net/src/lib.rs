@@ -235,11 +235,23 @@ pub fn now_us() -> u64 {
 
 /// 把一帧拆成若干 UDP 包。
 pub fn fragment(seq: u32, keyframe: bool, data: &[u8], ts_us: u64) -> Vec<Vec<u8>> {
-    fragment_with(seq, keyframe, false, data, ts_us)
+    fragment_with(STREAM_VIDEO, seq, keyframe, false, data, ts_us)
+}
+
+/// 按流编号拆分（明文路径，音频/文件用）。
+pub fn fragment_stream(
+    stream: u16,
+    seq: u32,
+    keyframe: bool,
+    data: &[u8],
+    ts_us: u64,
+) -> Vec<Vec<u8>> {
+    fragment_with(stream, seq, keyframe, false, data, ts_us)
 }
 
 /// 同上，但可指定 payload 是否为密文（加密后需要打 FLAG_ENCRYPTED）。
 pub fn fragment_with(
+    stream: u16,
     seq: u32,
     keyframe: bool,
     encrypted: bool,
@@ -440,18 +452,30 @@ impl UdpSender {
         data: &[u8],
         ts_us: u64,
     ) -> io::Result<u32> {
+        self.send_stream(STREAM_VIDEO, seq, keyframe, data, ts_us)
+    }
+
+    /// 往指定流发一帧（音频/文件）。加密时 nonce 用 (stream, seq) 组合。
+    pub fn send_stream(
+        &mut self,
+        stream: u16,
+        seq: u32,
+        keyframe: bool,
+        data: &[u8],
+        ts_us: u64,
+    ) -> io::Result<u32> {
         let packets = match &self.session {
             Some(s) => {
                 // 帧的 payload 整体加密：明文是 [ts_us(8)][data]，nonce 用帧序号
                 let mut plain = Vec::with_capacity(8 + data.len());
                 plain.extend_from_slice(&ts_us.to_le_bytes());
                 plain.extend_from_slice(data);
-                match s.seal_s2c(nonce_seq(STREAM_VIDEO, seq), &plain) {
-                    Some(ct) => fragment_with(seq, keyframe, true, &ct, ts_us),
+                match s.seal_s2c(nonce_seq(stream, seq), &plain) {
+                    Some(ct) => fragment_with(stream, seq, keyframe, true, &ct, ts_us),
                     None => return Ok(0),
                 }
             }
-            None => fragment(seq, keyframe, data, ts_us),
+            None => fragment_stream(stream, seq, keyframe, data, ts_us),
         };
         for p in &packets {
             // socket 是非阻塞的，发送缓冲满时 send 会返回 WouldBlock(10035)。
