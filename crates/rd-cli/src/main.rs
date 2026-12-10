@@ -633,12 +633,38 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn s
     } else {
         None
     };
-    let mut net = rd_net::UdpSender::connect(addr)?;
+    // 两种模式：
+    //   默认        主动连对方（控制端在监听时用）
+    //   --listen N  自己监听，等控制端连上来再推流（正常的被控端行为）
+    let mut host_session: Option<std::sync::Arc<rd_core::handshake::Session>> = None;
+    let mut net = if let Some(port) = arg_after("--listen").and_then(|s| s.parse::<u16>().ok()) {
+        let bound = rd_net::UdpSender::bind(port)?;
+        let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
+        let code = arg_after("--code").unwrap_or_else(secure::generate_code);
+        println!("本机识别码    {}", id.device_id());
+        println!("配对码        {code}");
+        println!("监听端口      {port}（等控制端连上来）");
+        let mut trust = rd_core::trust::TrustStore::load();
+        let (s, peer) = secure::host_handshake_on_sender(&bound, &id, &mut trust, Some(code))?;
+        let mut b = bound;
+        b.connect_to(peer)?;
+        println!("控制端已连接  {peer}");
+        host_session = Some(s);
+        b
+    } else {
+        rd_net::UdpSender::connect(addr)?
+    };
     #[allow(unused_mut)]
     let mut allow_input = true;
     let mut inputs_denied = 0u64;
 
     // 音频采集：起一个线程抓系统声音，主循环负责发（socket 不能跨线程抢）
+    let is_host = host_session.is_some();
+    if let Some(s) = host_session.take() {
+        net.set_session(s);
+        println!("握手成功：帧与控制包已加密（对端已配对）");
+    }
+
     let mut audio_seq = 0u32;
     let audio_q: Option<std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>> =
         if std::env::args().any(|a| a == "--audio") {
@@ -653,7 +679,7 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn s
             None
         };
 
-    if std::env::args().any(|a| a == "--secure") {
+    if !is_host && std::env::args().any(|a| a == "--secure") {
         let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
         println!("本机识别码    {}", id.device_id());
         let code = arg_after("--code");
@@ -967,8 +993,24 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--secure") {
         let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
         let code = arg_after("--code").unwrap_or_else(secure::generate_code);
-        println!("本机识别码    {}", id.device_id());
-        println!("配对码        {code}   （控制端用 --code {code}）");
+        // --connect <addr>：控制端主动连被控端（正常用法）
+        // 不传则退回旧行为：自己监听，等被控端推过来
+        if let Some(peer) = arg_after("--connect").and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+        {
+            println!("本机识别码    {}", id.device_id());
+            println!("连接           {peer}");
+            match secure::client_handshake_on_receiver(&mut rx, peer, &id, Some(code)) {
+                Ok(s) => {
+                    rx.set_session(s);
+                    println!("握手成功：此后只接受加密包");
+                }
+                Err(e) => {
+                    eprintln!("握手失败: {e}");
+                    return Err(e.into());
+                }
+            }
+            rx.set_read_timeout_ms(5)?;
+        } else {
         let mut trust = rd_core::trust::TrustStore::load();
         match secure::host_handshake(&mut rx, &id, &mut trust, Some(code)) {
             Ok(s) => {
@@ -981,6 +1023,7 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         rx.set_read_timeout_ms(5)?;
+        }
     }
 
     println!("playing udp/{port} — Esc 退出");
