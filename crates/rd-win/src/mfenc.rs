@@ -97,3 +97,54 @@ impl MfEncoder {
         Err("MF 编码器还没实现完".into())
     }
 }
+
+/// 枚举系统里的 H.264 硬件解码器 MFT。
+///
+/// 解码器和编码器相反：**输入**是 H.264 码流，输出通常是 NV12。
+/// 这一步只做能力侦察，用来判断硬件解码走哪条路。
+pub fn list_decoders() -> Vec<(String, String)> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Media::MediaFoundation::*;
+
+        let mut out = Vec::new();
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+
+        for (flags, tag) in [
+            (MFT_ENUM_FLAG_HARDWARE, "hardware"),
+            (MFT_ENUM_FLAG_ALL, "any"),
+        ] {
+            let in_type = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: MFVideoFormat_H264,
+            };
+            let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count = 0u32;
+            let rc = MFTEnumEx(
+                MFT_CATEGORY_VIDEO_DECODER,
+                flags,
+                Some(&in_type),
+                None,
+                &mut activates,
+                &mut count,
+            );
+            if rc.is_err() || activates.is_null() {
+                continue;
+            }
+            let list = std::slice::from_raw_parts(activates, count as usize);
+            for a in list.iter().flatten() {
+                match describe(a) {
+                    Some(s) => out.push((tag.to_string(), s)),
+                    None => out.push((tag.to_string(), "(unnamed)".to_string())),
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}

@@ -488,6 +488,17 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "decoders" => {
+            let list = rd_win::mfenc::list_decoders();
+            if list.is_empty() {
+                println!("没找到 H.264 解码器 MFT");
+            } else {
+                for (tag, name) in list {
+                    println!("{tag:<10} {name}");
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
         "play" => {
             let port = std::env::args()
                 .nth(2)
