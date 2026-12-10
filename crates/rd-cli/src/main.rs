@@ -499,6 +499,60 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "devices" => {
+            let mut list = rd_core::devices::DeviceList::load();
+            let sub = std::env::args().nth(2).unwrap_or_else(|| "list".to_string());
+            match sub.as_str() {
+                "list" => {
+                    if let Some(p) = rd_core::devices_path() {
+                        println!("设备列表文件: {}", p.display());
+                    }
+                    if list.is_empty() {
+                        println!("（还没有连接过任何设备）");
+                    } else {
+                        println!("{:<13} {:<22} {:<10} {}", "识别码", "最后地址", "备注", "多久之前");
+                        for e in list.recent() {
+
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let secs = now.saturating_sub(e.last_seen);
+                            let ago = if secs < 60 {
+                                format!("{secs} 秒前")
+                            } else if secs < 3600 {
+                                format!("{} 分钟前", secs / 60)
+                            } else if secs < 86400 {
+                                format!("{} 小时前", secs / 3600)
+                            } else {
+                                format!("{} 天前", secs / 86400)
+                            };
+                            println!("{:<13} {:<22} {:<10} {}", e.id, e.addr, e.name, ago);
+                        }
+                    }
+                }
+                "rm" => {
+                    let Some(id) = std::env::args().nth(3) else {
+                        eprintln!("用法: rd devices rm <九位识别码>");
+                        return std::process::ExitCode::from(1);
+                    };
+                    if list.remove(&id) {
+                        if let Err(e) = list.save() {
+                            eprintln!("保存失败: {e}");
+                            return std::process::ExitCode::from(1);
+                        }
+                        println!("已移除 {id}");
+                    } else {
+                        println!("没找到 {id}");
+                    }
+                }
+                other => {
+                    eprintln!("未知子命令: {other}（可用: list / rm）");
+                    return std::process::ExitCode::from(1);
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
         "play" => {
             let port = std::env::args()
                 .nth(2)
