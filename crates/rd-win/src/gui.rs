@@ -74,8 +74,8 @@ pub fn run(device_id: String) -> Result<()> {
         make_static(hwnd, 16, 88, 80, 22, "配对码：", 0);
         make_edit(hwnd, 100, 86, 120, 26, ID_CODE, "");
 
-        make_button(hwnd, 16, 128, 140, 34, "推送给对方", ID_BTN_CONNECT);
-        make_button(hwnd, 172, 128, 140, 34, "接收画面", ID_BTN_HOST);
+        make_button(hwnd, 16, 128, 140, 34, "等待连接（被控端）", ID_BTN_CONNECT);
+        make_button(hwnd, 172, 128, 140, 34, "连接对方（控制端）", ID_BTN_HOST);
 
         // 视频区：播放器以子窗口形式嵌进来，占窗口下半部分
         let video = CreateWindowExW(
@@ -239,10 +239,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         append_log(hwnd, "请先填对方地址，例如 192.168.1.10:9000");
                         return LRESULT(0);
                     }
+// 没填配对码就自动生成一个，写回输入框方便对方看
+                    let mut code_now = get_text(hwnd, ID_CODE);
+                    if code_now.trim().is_empty() {
+                        code_now = gen_code();
+                        set_text(hwnd, ID_CODE, &code_now);
+                        append_log(hwnd, &format!("配对码 {code_now}（请告诉对方）"));
+                    }
+                    // 被控端：监听模式，端口从地址栏末尾取（空则 9000）
+                    let listen_port = if addr.contains(':') {
+                        addr.rsplit(':').next().unwrap_or("9000").to_string()
+                    } else if addr.trim().is_empty() {
+                        "9000".to_string()
+                    } else {
+                        addr.trim().to_string()
+                    };
                     let mut args = vec![
                         "send".to_string(),
                         addr.trim().to_string(),
                         "--secure".to_string(),
+                        "--listen".to_string(),
+                        listen_port,
+                        "--audio".to_string(),
                     ];
                     if !code.trim().is_empty() {
                         args.push("--code".to_string());
@@ -252,19 +270,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 ID_BTN_HOST => {
                     let code = get_text(hwnd, ID_CODE);
-                    let port = get_text(hwnd, ID_ADDR);
-                    let port = if port.contains(':') {
-                        port.rsplit(':').next().unwrap_or("9000").to_string()
-                    } else if port.trim().is_empty() {
-                        "9000".to_string()
-                    } else {
-                        port.trim().to_string()
-                    };
+                    let addr_text = get_text(hwnd, ID_ADDR);
+                    let connect_to = addr_text.trim().to_string();
+                    if connect_to.is_empty() {
+                        append_log(hwnd, "请先填对方地址，例如 192.168.1.10:9000");
+                        return LRESULT(0);
+                    }
+                    // 本机接收端口交给系统分配
+                    let port = "0".to_string();
                     let mut args = vec![
                         "play".to_string(),
                         port,
                         "--secure".to_string(),
                         "--audio".to_string(),
+                        "--connect".to_string(),
+                        connect_to,
                     ];
                     // 把视频嵌到主窗口里
                     let embedded = VIDEO_HWND;
@@ -299,5 +319,21 @@ unsafe fn spawn_self(args: &[String], hwnd: HWND) {
         Err(e) => {
             append_log(hwnd, &format!("启动失败：{e}"));
         }
+    }
+}
+
+/// 生成 6 位配对码（时间纳秒低位，仅用于一次配对）
+pub fn gen_code() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!("{:06}", (nanos as u64 % 900_000) + 100_000)
+}
+
+unsafe fn set_text(hwnd: HWND, id: usize, text: &str) {
+    if let Ok(h) = GetDlgItem(Some(hwnd), id as i32) {
+        let wide = to_wide(text);
+        SetWindowTextW(h, PCWSTR(wide.as_ptr())).ok();
     }
 }
