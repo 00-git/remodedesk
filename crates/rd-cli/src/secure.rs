@@ -120,3 +120,98 @@ fn now_secs() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+/// 被控端：在自己的绑定端口上等控制端连上来，握手成功后返回对端地址。
+///
+/// 和 `host_handshake` 的区别是：这里用的是发送端 socket（未连接状态），
+/// 握手完成后调用方直接 `connect_to(peer)` 就能开始推流。
+pub fn host_handshake_on_sender(
+    tx: &rd_net::UdpSender,
+    id: &Identity,
+    trust: &mut TrustStore,
+    code: Option<String>,
+) -> Result<(Arc<Session>, std::net::SocketAddr), String> {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut last_err: Option<String> = None;
+
+    while Instant::now() < deadline {
+        let Some((pkt, from)) = tx.recv_raw_from(500) else {
+            continue;
+        };
+        let trusted: Vec<[u8; 32]> = trust.list().iter().map(|d| d.pubkey).collect();
+        let mut hh = HostHandshake::new(id, trusted, code.clone());
+        let reply = match hh.on_hello(&pkt) {
+            Ok(r) => r,
+            Err(_) => continue, // 不是握手包
+        };
+        tx.send_raw_to(&reply, from)
+            .map_err(|e| format!("发送 REPLY 失败: {e}"))?;
+
+        let Some((auth_pkt, from2)) = tx.recv_raw_from(3000) else {
+            last_err = Some("控制端没有回 AUTH".into());
+            continue;
+        };
+        if from2 != from {
+            last_err = Some("AUTH 来源地址不一致".into());
+            continue;
+        }
+        let (resp, outcome) = hh.on_auth(&auth_pkt);
+        tx.send_raw_to(&resp, from).map_err(|e| format!("发送结果失败: {e}"))?;
+        match outcome {
+            Ok(o) => {
+                if o.newly_paired {
+                    let _ = trust.add(o.peer_pubkey, "配对设备", Permission::Control, now_secs());
+                    let _ = trust.save();
+                }
+                return Ok((Arc::new(o.session), from));
+            }
+            Err(e) => {
+                last_err = Some(e.to_string());
+                continue;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "等待控制端超时（5 分钟无人连接）".into()))
+}
+
+/// 控制端：从自己绑定的端口主动向被控端发起握手。
+///
+/// 复用接收端的 socket，这样握手完成后同一个端口就能直接收流。
+pub fn client_handshake_on_receiver(
+    rx: &mut rd_net::UdpReceiver,
+    peer: std::net::SocketAddr,
+    id: &Identity,
+    code: Option<String>,
+) -> Result<Arc<Session>, String> {
+    let mut ch = ClientHandshake::new(id, code).map_err(|e| e.to_string())?;
+    let hello = ch.hello();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        rx.send_raw_to(&hello, peer)
+            .map_err(|e| format!("发送 HELLO 失败: {e}"))?;
+        let round = Instant::now() + Duration::from_millis(1200);
+        let mut sent_auth = false;
+        while Instant::now() < round {
+            let Some((pkt, from)) = rx.recv_raw(200) else {
+                continue;
+            };
+            if from != peer && !sent_auth {
+                continue;
+            }
+            if sent_auth {
+                // 等 OK
+                match ch.on_ok(&pkt) {
+                    Ok(s) => return Ok(Arc::new(s)),
+                    Err(e) => return Err(format!("握手被拒绝: {e}")),
+                }
+            }
+            let Ok(auth) = ch.on_reply(&pkt) else {
+                continue;
+            };
+            rx.send_raw_to(&auth, peer)
+                .map_err(|e| format!("发送 AUTH 失败: {e}"))?;
+            sent_auth = true;
+        }
+    }
+    Err("握手超时：对方没有响应（地址错了？对方没开 --host？）".into())
+}

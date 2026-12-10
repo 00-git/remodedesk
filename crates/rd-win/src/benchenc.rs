@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// 跑 `frames` 帧，返回 (平均ms, p50ms, p95ms, 平均包大小)。
-pub fn run(width: u32, height: u32, frames: u32, kbps: u32, use_nv12: bool) -> Result<(f64, f64, f64, f64), String> {
+pub fn run(width: u32, height: u32, fps: u32, frames: u32, kbps: u32, use_nv12: bool) -> Result<(f64, f64, f64, f64), String> {
     unsafe {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
@@ -50,7 +50,7 @@ pub fn run(width: u32, height: u32, frames: u32, kbps: u32, use_nv12: bool) -> R
             device.as_raw() as *mut core::ffi::c_void,
             width,
             height,
-            60,
+            fps,
             kbps * 1000,
             super::nvenc::Codec::H264,
             120,
@@ -86,6 +86,8 @@ pub fn run(width: u32, height: u32, frames: u32, kbps: u32, use_nv12: bool) -> R
         }
 
         let mut times = Vec::with_capacity(frames as usize);
+        let mut dec_times: Vec<f64> = Vec::with_capacity(frames as usize);
+        let mut dec: Option<openh264::decoder::Decoder> = None;
         let mut bytes = 0u64;
         for f in 0..frames {
             let pane = &panes[(f as usize) % npanes];
@@ -110,6 +112,23 @@ pub fn run(width: u32, height: u32, frames: u32, kbps: u32, use_nv12: bool) -> R
             let out = enc.encode(src, f % 120 == 0)?;
             times.push(t0.elapsed().as_secs_f64() * 1000.0);
             bytes += out.data.len() as u64;
+
+            // 同时量一下软件解码（openh264）的耗时：判断 4K 是否必须上硬解
+            if dec.is_none() {
+                dec = Some(openh264::decoder::Decoder::new().map_err(|e| format!("decoder: {e}"))?);
+            }
+            if let Some(d) = dec.as_mut() {
+                let td = std::time::Instant::now();
+                let mut ok = false;
+                for nal in openh264::nal_units(&out.data) {
+                    if let Ok(Some(_frame)) = d.decode(nal) {
+                        ok = true;
+                    }
+                }
+                if ok {
+                    dec_times.push(td.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
         }
 
         // 丢掉前 10 帧（冷启动、着色器预热）
@@ -120,6 +139,15 @@ pub fn run(width: u32, height: u32, frames: u32, kbps: u32, use_nv12: bool) -> R
         let p50 = t[t.len() / 2];
         let p95 = t[(t.len() as f64 * 0.95) as usize % t.len().max(1)];
         let avg_bytes = bytes as f64 / frames as f64;
+        if !dec_times.is_empty() {
+            dec_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let davg = dec_times.iter().sum::<f64>() / dec_times.len() as f64;
+            let dp50 = dec_times[dec_times.len() / 2];
+            println!(
+                "decode(软件): avg {davg:.2}ms  p50 {dp50:.2}ms  n={}",
+                dec_times.len()
+            );
+        }
         Ok((avg, p50, p95, avg_bytes))
     }
 }

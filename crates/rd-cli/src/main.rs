@@ -32,7 +32,11 @@ fn main() -> std::process::ExitCode {
                 .nth(5)
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(300);
-            match send(&peer, frames, kbps, keyint) {
+            // --fps / --kbps 可覆盖：4K144 之类需要按硬件能力调
+            let fps_override = arg_after("--fps").and_then(|s| s.parse::<u32>().ok());
+            let kbps_override = arg_after("--kbps").and_then(|s| s.parse::<u32>().ok());
+            let kbps = kbps_override.unwrap_or(kbps);
+            match send(&peer, frames, kbps, keyint, fps_override) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("send failed: {e}");
@@ -117,11 +121,23 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         "bench-enc2" => {
-            let (w, h) = (1920u32, 1080u32);
-            println!("合成运动画面 {w}x{h}，跑 300 帧…");
-            let use_nv12 = std::env::args().nth(2).is_some();
+            // 用法：rd bench-enc2 [w] [h] [fps] [kbps] [nv12]
+            let arg = |n: usize, d: u32| -> u32 {
+                std::env::args()
+                    .nth(n)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(d)
+            };
+            let w = arg(2, 1920);
+            let h = arg(3, 1080);
+            let fps = arg(4, 60);
+            let kbps = arg(5, 12_000);
+            let use_nv12 = std::env::args().any(|a| a == "nv12");
+            println!(
+                "合成运动画面 {w}x{h} @ {fps}fps / {kbps} kbps，跑 300 帧…"
+            );
             println!("输入格式: {}", if use_nv12 { "NV12（GPU 转换）" } else { "ARGB" });
-            match rd_win::benchenc::run(w, h, 300, 12_000, use_nv12) {
+            match rd_win::benchenc::run(w, h, fps, 300, kbps, use_nv12) {
                 Ok((avg, p50, p95, bytes)) => {
                     println!(
                         "encode: avg {avg:.2}ms  p50 {p50:.2}ms  p95 {p95:.2}ms  {:.1} KB/frame",
@@ -472,6 +488,17 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "decoders" => {
+            let list = rd_win::mfenc::list_decoders();
+            if list.is_empty() {
+                println!("没找到 H.264 解码器 MFT");
+            } else {
+                for (tag, name) in list {
+                    println!("{tag:<10} {name}");
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
         "play" => {
             let port = std::env::args()
                 .nth(2)
@@ -583,7 +610,7 @@ fn probe() {
     println!("  caps       {}", caps.summary());
 }
 
-fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn std::error::Error>> {
+fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
     use std::net::ToSocketAddrs;
 
     let addr = peer
@@ -633,12 +660,38 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn s
     } else {
         None
     };
-    let mut net = rd_net::UdpSender::connect(addr)?;
+    // 两种模式：
+    //   默认        主动连对方（控制端在监听时用）
+    //   --listen N  自己监听，等控制端连上来再推流（正常的被控端行为）
+    let mut host_session: Option<std::sync::Arc<rd_core::handshake::Session>> = None;
+    let mut net = if let Some(port) = arg_after("--listen").and_then(|s| s.parse::<u16>().ok()) {
+        let bound = rd_net::UdpSender::bind(port)?;
+        let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
+        let code = arg_after("--code").unwrap_or_else(secure::generate_code);
+        println!("本机识别码    {}", id.device_id());
+        println!("配对码        {code}");
+        println!("监听端口      {port}（等控制端连上来）");
+        let mut trust = rd_core::trust::TrustStore::load();
+        let (s, peer) = secure::host_handshake_on_sender(&bound, &id, &mut trust, Some(code))?;
+        let mut b = bound;
+        b.connect_to(peer)?;
+        println!("控制端已连接  {peer}");
+        host_session = Some(s);
+        b
+    } else {
+        rd_net::UdpSender::connect(addr)?
+    };
     #[allow(unused_mut)]
     let mut allow_input = true;
     let mut inputs_denied = 0u64;
 
     // 音频采集：起一个线程抓系统声音，主循环负责发（socket 不能跨线程抢）
+    let is_host = host_session.is_some();
+    if let Some(s) = host_session.take() {
+        net.set_session(s);
+        println!("握手成功：帧与控制包已加密（对端已配对）");
+    }
+
     let mut audio_seq = 0u32;
     let audio_q: Option<std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>> =
         if std::env::args().any(|a| a == "--audio") {
@@ -653,7 +706,7 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn s
             None
         };
 
-    if std::env::args().any(|a| a == "--secure") {
+    if !is_host && std::env::args().any(|a| a == "--secure") {
         let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
         println!("本机识别码    {}", id.device_id());
         let code = arg_after("--code");
@@ -693,7 +746,7 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn s
     // 不限速时接收端（解码+缩放约 19ms/帧）追不上发送端，延迟会一路累积到几百毫秒。
     // 接收端单帧约 18.6ms（上限 53fps），发送端给 30fps 才有余量。
     // 之前硬编给 60fps，接收端每秒差 7 帧，14 秒就积压出 1.7 秒延迟。
-    let fps_cap = 60u64;
+    let fps_cap = fps_arg.unwrap_or(60).clamp(10, 240) as u64;
     // 实际节奏由接收端反馈决定（初始 60，收到反馈后按对方处理能力调整）
     let mut target_fps = fps_cap;
     let frame_interval = std::time::Duration::from_millis(1000 / fps_cap);
@@ -967,8 +1020,24 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--secure") {
         let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
         let code = arg_after("--code").unwrap_or_else(secure::generate_code);
-        println!("本机识别码    {}", id.device_id());
-        println!("配对码        {code}   （控制端用 --code {code}）");
+        // --connect <addr>：控制端主动连被控端（正常用法）
+        // 不传则退回旧行为：自己监听，等被控端推过来
+        if let Some(peer) = arg_after("--connect").and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+        {
+            println!("本机识别码    {}", id.device_id());
+            println!("连接           {peer}");
+            match secure::client_handshake_on_receiver(&mut rx, peer, &id, Some(code)) {
+                Ok(s) => {
+                    rx.set_session(s);
+                    println!("握手成功：此后只接受加密包");
+                }
+                Err(e) => {
+                    eprintln!("握手失败: {e}");
+                    return Err(e.into());
+                }
+            }
+            rx.set_read_timeout_ms(5)?;
+        } else {
         let mut trust = rd_core::trust::TrustStore::load();
         match secure::host_handshake(&mut rx, &id, &mut trust, Some(code)) {
             Ok(s) => {
@@ -981,6 +1050,7 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         rx.set_read_timeout_ms(5)?;
+        }
     }
 
     println!("playing udp/{port} — Esc 退出");

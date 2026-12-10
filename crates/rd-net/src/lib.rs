@@ -351,6 +351,51 @@ pub const PING: &[u8] = b"RDPG";
 pub const PONG: &[u8] = b"RDPO";
 
 impl UdpSender {
+/// 只绑定端口、暂不连接：被控端要先等控制端找上门，知道对方地址后再 connect。
+    pub fn bind(port: u16) -> io::Result<Self> {
+        let sock = UdpSocket::bind(("0.0.0.0", port))?;
+        disable_udp_connreset(&sock)?;
+        sock.set_nonblocking(true)?;
+        Ok(Self {
+            sock,
+            peer: SocketAddr::from(([0, 0, 0, 0], 0)),
+            packets_sent: 0,
+            bytes_sent: 0,
+            session: None,
+            ctl_out: std::cell::Cell::new(0),
+            ctl_in_last: std::cell::Cell::new(0),
+        })
+    }
+
+    /// 握手完成后锁定对端地址（之后 send 就走这个地址）
+    pub fn connect_to(&mut self, peer: SocketAddr) -> io::Result<()> {
+        self.sock.connect(peer)?;
+        // 连接后恢复非阻塞：控制包轮询不能卡住发送循环
+        self.sock.set_nonblocking(true)?;
+        self.peer = peer;
+        Ok(())
+    }
+
+    /// 握手阶段用：从任意地址收一个包（未连接状态）
+    pub fn recv_raw_from(&self, timeout_ms: u64) -> Option<(Vec<u8>, SocketAddr)> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        let mut buf = [0u8; 2048];
+        loop {
+            if let Ok((n, from)) = self.sock.recv_from(&mut buf) {
+                return Some((buf[..n].to_vec(), from));
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// 握手阶段用：向指定地址原样发包（未连接状态）
+    pub fn send_raw_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<()> {
+        self.sock.send_to(data, addr).map(|_| ())
+    }
+
     pub fn connect(peer: SocketAddr) -> io::Result<Self> {
         let sock = UdpSocket::bind("0.0.0.0:0")?;
         sock.connect(peer)?;
