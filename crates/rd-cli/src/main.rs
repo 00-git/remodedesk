@@ -729,7 +729,8 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32>) -
         let (s, peer) = secure::host_handshake_on_sender(&bound, &id, &mut trust, Some(code))?;
         let mut b = bound;
         b.connect_to(peer)?;
-        println!("控制端已连接  {peer}");
+        record_device(&s.peer_pubkey, &peer.to_string(), "");
+        println!("控制端已连接  {peer}（已记入设备列表）");
         host_session = Some(s);
         b
     } else {
@@ -1082,8 +1083,10 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
             println!("连接           {peer}");
             match secure::client_handshake_on_receiver(&mut rx, peer, &id, Some(code)) {
                 Ok(s) => {
+                    let pk = s.peer_pubkey;
                     rx.set_session(s);
-                    println!("握手成功：此后只接受加密包");
+                    record_device(&pk, &peer.to_string(), "");
+                    println!("握手成功：此后只接受加密包（已记入设备列表）");
                 }
                 Err(e) => {
                     eprintln!("握手失败: {e}");
@@ -1660,6 +1663,19 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
     }
     Some(out)
 }
+/// 记录一台连过的设备，供 `rd devices` 显示
+fn record_device(peer_pubkey: &[u8; 32], addr: &str, name: &str) {
+    let id = rd_core::identity::format_id(peer_pubkey).replace(' ', "");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut list = rd_core::devices::DeviceList::load();
+    if list.touch(&id, addr, name, now) {
+        let _ = list.save();
+    }
+}
+
 /// 取 `--name value` 形式的参数值
 fn arg_after(name: &str) -> Option<String> {
     let mut it = std::env::args().skip(1);
