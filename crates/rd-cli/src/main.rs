@@ -499,6 +499,60 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "devices" => {
+            let mut list = rd_core::devices::DeviceList::load();
+            let sub = std::env::args().nth(2).unwrap_or_else(|| "list".to_string());
+            match sub.as_str() {
+                "list" => {
+                    if let Some(p) = rd_core::devices_path() {
+                        println!("设备列表文件: {}", p.display());
+                    }
+                    if list.is_empty() {
+                        println!("（还没有连接过任何设备）");
+                    } else {
+                        println!("{:<13} {:<22} {:<10} {}", "识别码", "最后地址", "备注", "多久之前");
+                        for e in list.recent() {
+
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let secs = now.saturating_sub(e.last_seen);
+                            let ago = if secs < 60 {
+                                format!("{secs} 秒前")
+                            } else if secs < 3600 {
+                                format!("{} 分钟前", secs / 60)
+                            } else if secs < 86400 {
+                                format!("{} 小时前", secs / 3600)
+                            } else {
+                                format!("{} 天前", secs / 86400)
+                            };
+                            println!("{:<13} {:<22} {:<10} {}", e.id, e.addr, e.name, ago);
+                        }
+                    }
+                }
+                "rm" => {
+                    let Some(id) = std::env::args().nth(3) else {
+                        eprintln!("用法: rd devices rm <九位识别码>");
+                        return std::process::ExitCode::from(1);
+                    };
+                    if list.remove(&id) {
+                        if let Err(e) = list.save() {
+                            eprintln!("保存失败: {e}");
+                            return std::process::ExitCode::from(1);
+                        }
+                        println!("已移除 {id}");
+                    } else {
+                        println!("没找到 {id}");
+                    }
+                }
+                other => {
+                    eprintln!("未知子命令: {other}（可用: list / rm）");
+                    return std::process::ExitCode::from(1);
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
         "play" => {
             let port = std::env::args()
                 .nth(2)
@@ -675,7 +729,8 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32>) -
         let (s, peer) = secure::host_handshake_on_sender(&bound, &id, &mut trust, Some(code))?;
         let mut b = bound;
         b.connect_to(peer)?;
-        println!("控制端已连接  {peer}");
+        record_device(&s.peer_pubkey, &peer.to_string(), "");
+        println!("控制端已连接  {peer}（已记入设备列表）");
         host_session = Some(s);
         b
     } else {
@@ -1028,8 +1083,10 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
             println!("连接           {peer}");
             match secure::client_handshake_on_receiver(&mut rx, peer, &id, Some(code)) {
                 Ok(s) => {
+                    let pk = s.peer_pubkey;
                     rx.set_session(s);
-                    println!("握手成功：此后只接受加密包");
+                    record_device(&pk, &peer.to_string(), "");
+                    println!("握手成功：此后只接受加密包（已记入设备列表）");
                 }
                 Err(e) => {
                     eprintln!("握手失败: {e}");
@@ -1606,6 +1663,19 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
     }
     Some(out)
 }
+/// 记录一台连过的设备，供 `rd devices` 显示
+fn record_device(peer_pubkey: &[u8; 32], addr: &str, name: &str) {
+    let id = rd_core::identity::format_id(peer_pubkey).replace(' ', "");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut list = rd_core::devices::DeviceList::load();
+    if list.touch(&id, addr, name, now) {
+        let _ = list.save();
+    }
+}
+
 /// 取 `--name value` 形式的参数值
 fn arg_after(name: &str) -> Option<String> {
     let mut it = std::env::args().skip(1);
