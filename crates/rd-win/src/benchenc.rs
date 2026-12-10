@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// 跑 `frames` 帧，返回 (平均ms, p50ms, p95ms, 平均包大小)。
-pub fn run(width: u32, height: u32, frames: u32, kbps: u32, use_nv12: bool) -> Result<(f64, f64, f64, f64), String> {
+pub fn run(width: u32, height: u32, fps: u32, frames: u32, kbps: u32, use_nv12: bool) -> Result<(f64, f64, f64, f64), String> {
     unsafe {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
@@ -50,7 +50,7 @@ pub fn run(width: u32, height: u32, frames: u32, kbps: u32, use_nv12: bool) -> R
             device.as_raw() as *mut core::ffi::c_void,
             width,
             height,
-            60,
+            fps,
             kbps * 1000,
             super::nvenc::Codec::H264,
             120,

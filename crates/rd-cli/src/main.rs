@@ -32,7 +32,11 @@ fn main() -> std::process::ExitCode {
                 .nth(5)
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(300);
-            match send(&peer, frames, kbps, keyint) {
+            // --fps / --kbps 可覆盖：4K144 之类需要按硬件能力调
+            let fps_override = arg_after("--fps").and_then(|s| s.parse::<u32>().ok());
+            let kbps_override = arg_after("--kbps").and_then(|s| s.parse::<u32>().ok());
+            let kbps = kbps_override.unwrap_or(kbps);
+            match send(&peer, frames, kbps, keyint, fps_override) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("send failed: {e}");
@@ -117,11 +121,23 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         "bench-enc2" => {
-            let (w, h) = (1920u32, 1080u32);
-            println!("合成运动画面 {w}x{h}，跑 300 帧…");
-            let use_nv12 = std::env::args().nth(2).is_some();
+            // 用法：rd bench-enc2 [w] [h] [fps] [kbps] [nv12]
+            let arg = |n: usize, d: u32| -> u32 {
+                std::env::args()
+                    .nth(n)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(d)
+            };
+            let w = arg(2, 1920);
+            let h = arg(3, 1080);
+            let fps = arg(4, 60);
+            let kbps = arg(5, 12_000);
+            let use_nv12 = std::env::args().any(|a| a == "nv12");
+            println!(
+                "合成运动画面 {w}x{h} @ {fps}fps / {kbps} kbps，跑 300 帧…"
+            );
             println!("输入格式: {}", if use_nv12 { "NV12（GPU 转换）" } else { "ARGB" });
-            match rd_win::benchenc::run(w, h, 300, 12_000, use_nv12) {
+            match rd_win::benchenc::run(w, h, fps, 300, kbps, use_nv12) {
                 Ok((avg, p50, p95, bytes)) => {
                     println!(
                         "encode: avg {avg:.2}ms  p50 {p50:.2}ms  p95 {p95:.2}ms  {:.1} KB/frame",
@@ -583,7 +599,7 @@ fn probe() {
     println!("  caps       {}", caps.summary());
 }
 
-fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn std::error::Error>> {
+fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
     use std::net::ToSocketAddrs;
 
     let addr = peer
@@ -719,7 +735,7 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64) -> Result<(), Box<dyn s
     // 不限速时接收端（解码+缩放约 19ms/帧）追不上发送端，延迟会一路累积到几百毫秒。
     // 接收端单帧约 18.6ms（上限 53fps），发送端给 30fps 才有余量。
     // 之前硬编给 60fps，接收端每秒差 7 帧，14 秒就积压出 1.7 秒延迟。
-    let fps_cap = 60u64;
+    let fps_cap = fps_arg.unwrap_or(60).clamp(10, 240) as u64;
     // 实际节奏由接收端反馈决定（初始 60，收到反馈后按对方处理能力调整）
     let mut target_fps = fps_cap;
     let frame_interval = std::time::Duration::from_millis(1000 / fps_cap);
