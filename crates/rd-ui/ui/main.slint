@@ -1,0 +1,151 @@
+import { Button } from "std-widgets.slint";
+
+// 主界面（先求能编译运行，再逐步润色）
+//
+// 视频不画在这里：D3D11 播放器是原生子窗口，之后会覆盖在底部那块矩形上。
+
+export component AppWindow inherits Window {
+    in property <string> my-id;
+    in property <[string]> device-rows;
+    in-out property <string> address;
+    in-out property <string> code;
+    in-out property <string> status;
+
+    callback connect-clicked(string, string);
+    callback host-clicked(string);
+    callback device-picked(int);
+
+    title: "remodedesk";
+    width: 880px;
+    height: 620px;
+    background: #ffffff;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        // 顶部：本机识别码 + 等待连接
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "本机识别码";
+                font-size: 13px;
+                color: #6b7688;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.my-id;
+                font-size: 15px;
+                font-weight: 700;
+                color: #1d2330;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "等待连接（被控端）";
+                clicked => { root.host-clicked(root.code); }
+            }
+        }
+
+        // 设备列表
+        Text {
+            text: "最近连接的设备（点一下填地址）";
+            font-size: 13px;
+            color: #6b7688;
+        }
+        Rectangle {
+            height: 120px;
+            border-radius: 10px;
+            background: #f7f9fc;
+            border-width: 1px;
+            border-color: #e5eaf2;
+
+            VerticalLayout {
+                padding: 8px;
+                spacing: 4px;
+                for row[i] in device-rows : Text {
+                    text: row;
+                    font-size: 14px;
+                    color: #1d2330;
+                    height: 24px;
+                    vertical-alignment: center;
+                    TouchArea {
+                        clicked => { root.device-picked(i); }
+                    }
+                }
+            }
+        }
+
+        // 连接表单
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "对方地址";
+                font-size: 13px;
+                color: #6b7688;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                horizontal-stretch: 2;
+                height: 34px;
+                border-radius: 8px;
+                background: #f7f9fc;
+                border-width: 1px;
+                border-color: #dbe3ee;
+                TextInput {
+                    text <=> root.address;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                    padding-left: 8px;
+                }
+            }
+            Text {
+                text: "配对码";
+                font-size: 13px;
+                color: #6b7688;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                width: 110px;
+                height: 34px;
+                border-radius: 8px;
+                background: #f7f9fc;
+                border-width: 1px;
+                border-color: #dbe3ee;
+                TextInput {
+                    text <=> root.code;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                    padding-left: 8px;
+                }
+            }
+            Button {
+                text: "连接对方";
+                clicked => { root.connect-clicked(root.address, root.code); }
+            }
+        }
+
+        // 视频区（原生播放器覆盖在这里）
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: 10px;
+            background: #0d1117;
+
+            Text {
+                text: "连接后这里显示对方画面";
+                color: #4a5568;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        // 状态栏
+        Text {
+            text: root.status;
+            font-size: 12px;
+            color: #6b7688;
+            height: 18px;
+        }
+    }
+}

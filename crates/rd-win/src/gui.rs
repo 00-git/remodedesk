@@ -19,6 +19,8 @@ const ID_BTN_HOST: usize = 1004;
 const ID_LOG: usize = 1005;
 /// 视频区：播放器作为子窗口嵌进来
 const ID_VIDEO: usize = 1007;
+/// 最近设备列表框
+const ID_DEVICES: usize = 1008;
 const ID_IDCODE: usize = 1006;
 
 struct Ctx {
@@ -98,6 +100,34 @@ pub fn run(device_id: String) -> Result<()> {
         )
         .ok();
         VIDEO_HWND = video.map(|v| v.0 as isize).unwrap_or(0);
+
+        // 最近设备列表：选中一条就把地址填进输入框，省得手打
+        let list = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            w!("LISTBOX"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x0020) | WINDOW_STYLE(0x0100), // WS_VSCROLL | LBS_NOTIFY
+            16,
+            176,
+            486,
+            54,
+            Some(hwnd),
+            Some(HMENU(ID_DEVICES as *mut _)),
+            Some(HINSTANCE(
+                GetModuleHandleW(None)
+                    .map(|m| m.0)
+                    .unwrap_or(std::ptr::null_mut()),
+            )),
+            None,
+        )
+        .ok();
+        if let Some(l) = list {
+            fill_device_list(l);
+            // 默认选中第一条
+            unsafe {
+                SendMessageW(l, 0x0186, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+        }
 
         make_log(hwnd, 16, 328, 486, 110);
 
@@ -298,6 +328,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     spawn_self(&args, hwnd);
                 }
+                ID_DEVICES => {
+                    // LBN_SELCHANGE = 1：选中的设备直接填进地址栏
+                    if (wparam.0 >> 16) == 1 {
+                        if let Ok(l) = GetDlgItem(Some(hwnd), ID_DEVICES as i32) {
+                            if let Some(addr) = selected_addr(l) {
+                                set_text(hwnd, ID_ADDR, &addr);
+                                append_log(hwnd, &format!("已选中设备：{addr}"));
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -358,4 +399,41 @@ pub fn confirm_pairing(device_id: &str, peer: &str) -> bool {
         );
         r == IDYES
     }
+}
+/// 把最近连接过的设备填进列表框
+unsafe fn fill_device_list(list: HWND) {
+    let store = rd_core::devices::DeviceList::load();
+    for e in store.recent() {
+        let text = format!("{}  {}  {}", e.id, e.addr, e.name);
+        let w = to_wide(&text);
+        SendMessageW(
+            list,
+            0x0180, // LB_ADDSTRING
+            Some(WPARAM(0)),
+            Some(LPARAM(w.as_ptr() as isize)),
+        );
+    }
+}
+
+/// 取列表框里选中项的地址（第二段）
+unsafe fn selected_addr(list: HWND) -> Option<String> {
+    let idx = SendMessageW(list, 0x0188, Some(WPARAM(0)), Some(LPARAM(0))).0; // LB_GETCURSEL
+    if idx < 0 {
+        return None;
+    }
+    let mut buf = [0u16; 256];
+    let n = SendMessageW(
+        list,
+        0x0189, // LB_GETTEXT
+        Some(WPARAM(idx as usize)),
+        Some(LPARAM(buf.as_mut_ptr() as isize)),
+    )
+    .0;
+    if n <= 0 {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..n as usize]);
+    let mut parts = s.split_whitespace();
+    let _id = parts.next()?;
+    parts.next().map(|v| v.to_string())
 }
