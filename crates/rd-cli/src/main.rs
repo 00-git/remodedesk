@@ -9,6 +9,20 @@ use rd_win::WindowsCapturer;
 
 fn main() -> std::process::ExitCode {
     let arg = std::env::args().nth(1).unwrap_or_else(|| "probe".to_string());
+    // 没有子命令 = 双击启动，直接进界面。用户不该为了开窗口先学命令行。
+    if std::env::args().count() <= 1 {
+        let id = rd_core::identity::Identity::load_or_create()
+            .map(|i| i.device_id())
+            .unwrap_or_else(|_| "未知".to_string());
+        match rd_win::gui::run(id) {
+            Ok(()) => return std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("打开界面失败: {e}（可以用 rd 子命令走命令行）");
+                return std::process::ExitCode::from(1);
+            }
+        }
+    }
+
     match arg.as_str() {
         "probe" => {
             probe();
