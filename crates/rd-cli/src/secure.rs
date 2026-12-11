@@ -60,6 +60,7 @@ pub fn host_handshake(
     id: &Identity,
     trust: &mut TrustStore,
     code: Option<String>,
+    confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Arc<Session>, String> {
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut last_err: Option<String> = None;
@@ -91,6 +92,13 @@ pub fn host_handshake(
         match outcome {
             Ok(o) => {
                 if o.newly_paired {
+                    // 首次配对必须由本机用户在图形界面确认：
+                    // 否则任何能远程执行命令的人都能把设备加进白名单。
+                    let peer_id = rd_core::identity::format_id(&o.peer_pubkey);
+                    if !confirm(&peer_id, &"对方".to_string()) {
+                        last_err = Some("本机用户拒绝了这次授权".into());
+                        continue;
+                    }
                     let _ = trust.add(o.peer_pubkey, "配对设备", Permission::Control, now_secs());
                     let _ = trust.save();
                 }
@@ -130,6 +138,7 @@ pub fn host_handshake_on_sender(
     id: &Identity,
     trust: &mut TrustStore,
     code: Option<String>,
+    confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<(Arc<Session>, std::net::SocketAddr), String> {
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut last_err: Option<String> = None;
@@ -160,6 +169,12 @@ pub fn host_handshake_on_sender(
         match outcome {
             Ok(o) => {
                 if o.newly_paired {
+                    // 首次配对必须由本机用户确认（见 host_handshake 的说明）
+                    let peer_id = rd_core::identity::format_id(&o.peer_pubkey);
+                    if !confirm(&peer_id, &from.to_string()) {
+                        last_err = Some("本机用户拒绝了这次授权".into());
+                        continue;
+                    }
                     let _ = trust.add(o.peer_pubkey, "配对设备", Permission::Control, now_secs());
                     let _ = trust.save();
                 }

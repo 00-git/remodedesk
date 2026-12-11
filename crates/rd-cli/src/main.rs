@@ -726,7 +726,13 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32>) -
         println!("配对码        {code}");
         println!("监听端口      {port}（等控制端连上来）");
         let mut trust = rd_core::trust::TrustStore::load();
-        let (s, peer) = secure::host_handshake_on_sender(&bound, &id, &mut trust, Some(code))?;
+        let (s, peer) = secure::host_handshake_on_sender(
+            &bound,
+            &id,
+            &mut trust,
+            Some(code),
+            &|dev_id, addr| rd_win::gui::confirm_pairing(dev_id, addr),
+        )?;
         let mut b = bound;
         b.connect_to(peer)?;
         record_device(&s.peer_pubkey, &peer.to_string(), "");
@@ -1096,7 +1102,13 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
             rx.set_read_timeout_ms(5)?;
         } else {
         let mut trust = rd_core::trust::TrustStore::load();
-        match secure::host_handshake(&mut rx, &id, &mut trust, Some(code)) {
+        match secure::host_handshake(
+            &mut rx,
+            &id,
+            &mut trust,
+            Some(code),
+            &|dev_id, addr| rd_win::gui::confirm_pairing(dev_id, addr),
+        ) {
             Ok(s) => {
                 rx.set_session(s);
                 println!("握手成功：此后只接受加密包");

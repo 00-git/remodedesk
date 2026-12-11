@@ -337,3 +337,25 @@ unsafe fn set_text(hwnd: HWND, id: usize, text: &str) {
         SetWindowTextW(h, PCWSTR(wide.as_ptr())).ok();
     }
 }
+/// 本机弹窗确认一次配对。
+///
+/// 为什么必须走 GUI：如果授权能由命令行完成，任何拿到 SSH（或能远程执行命令）
+/// 的人都能把设备加进白名单，"物理在场"这道门就形同虚设。
+/// 弹窗用的是系统模态对话框，只有真人在本机点"是"才会返回 true。
+pub fn confirm_pairing(device_id: &str, peer: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_YESNO, IDYES};
+    let text = format!(
+        "有一台设备请求控制本机：\n\n识别码：{device_id}\n来源：{peer}\n\n只在你确实知道这台设备时才点「是」。"
+    );
+    let text_w = to_wide(&text);
+    let cap = to_wide("远程桌面 - 授权请求");
+    unsafe {
+        let r = MessageBoxW(
+            None,
+            PCWSTR(text_w.as_ptr()),
+            PCWSTR(cap.as_ptr()),
+            MB_YESNO | MB_ICONWARNING,
+        );
+        r == IDYES
+    }
+}
