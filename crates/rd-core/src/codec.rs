@@ -27,9 +27,9 @@ impl std::fmt::Display for CodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CodeError::Empty => write!(f, "请输入正确的识别码"),
-            CodeError::TooShort(n) => write!(f, "请输入正确的识别码"),
-            CodeError::TooLong(n) => write!(f, "请输入正确的识别码"),
-            CodeError::NotDigit(c) => write!(f, "请输入正确的识别码"),
+            CodeError::TooShort(_) => write!(f, "请输入正确的识别码"),
+            CodeError::TooLong(_) => write!(f, "请输入正确的识别码"),
+            CodeError::NotDigit(_) => write!(f, "请输入正确的识别码"),
             CodeError::CheckDigit => write!(f, "请输入正确的识别码"),
         }
     }

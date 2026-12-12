@@ -64,6 +64,19 @@ fn default_permission() -> Permission {
     Permission::Control
 }
 
+impl PairedDevice {
+    /// 公钥解回字节；文件被手工改坏时返回 None（调用方跳过这台设备）
+    pub fn pubkey_bytes(&self) -> Option<[u8; 32]> {
+        let raw = unhex(&self.pk)?;
+        if raw.len() != 32 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&raw);
+        Some(out)
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -301,6 +314,23 @@ fn hex(bytes: &[u8]) -> String {
         s.push(H[(b & 0x0f) as usize] as char);
     }
     s
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let mut i = 0;
+    while i < b.len() {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Some(out)
 }
 
 #[cfg(test)]

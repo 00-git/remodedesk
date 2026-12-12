@@ -3,11 +3,40 @@
 //! 控制端主动发起，被控端等待；握手成功后双方拿到同一套会话密钥，
 //! 之后的帧和控制包全部加密（见 rd-net 的 session 逻辑）。
 
-use rd_core::handshake::{ClientHandshake, HostHandshake, Session, encode_fail};
+use rd_core::handshake::{
+    encode_fail, ClientHandshake, CodeKind, CodeSpec, HostHandshake, HostPolicy, Session,
+};
 use rd_core::identity::Identity;
 use rd_core::trust::{Permission, TrustStore};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// 老的 `TrustStore` + 单个配对码 → 握手策略（#39 之后由 access.json 直接构造）
+fn policy_from_trust(trust: &TrustStore, code: Option<String>) -> HostPolicy {
+    HostPolicy {
+        allow_control: true,
+        codes: code
+            .map(|c| {
+                vec![CodeSpec {
+                    kind: CodeKind::Temp,
+                    code: c,
+                }]
+            })
+            .unwrap_or_default(),
+        trusted: trust
+            .list()
+            .iter()
+            .map(|d| rd_core::access::PairedDevice {
+                id: rd_core::identity::format_id(&d.pubkey).replace(' ', ""),
+                name: d.name.clone(),
+                pk: d.pubkey.iter().map(|b| format!("{b:02x}")).collect(),
+                added: d.added_at,
+                permission: d.permission,
+                assist: false,
+            })
+            .collect(),
+    }
+}
 
 /// 控制端：向被控端发起握手。`code` 是首次配对时被控端屏幕上显示的 6 位码。
 pub fn client_handshake(
@@ -69,13 +98,17 @@ pub fn host_handshake(
             continue;
         };
         // 每次来一个 HELLO 都重建状态机（可能是别人在扫）
-        let trusted: Vec<[u8; 32]> = trust.list().iter().map(|d| d.pubkey).collect();
-        let mut hh = HostHandshake::new(id, trusted, code.clone());
+        let mut hh = HostHandshake::new(id, policy_from_trust(trust, code.clone()));
         let reply = match hh.on_hello(&pkt) {
             Ok(r) => r,
             Err(_) => continue, // 不是握手包，忽略
         };
-        rx.send_raw_to(&reply, from).map_err(|e| format!("发送 REPLY 失败: {e}"))?;
+        rx.send_raw_to(reply.bytes(), from)
+            .map_err(|e| format!("发送 REPLY 失败: {e}"))?;
+        if reply.is_reject() {
+            last_err = Some("本机已关闭远程控制".into());
+            continue;
+        }
 
         let Some((auth_pkt, from2)) = rx.recv_raw(3000) else {
             last_err = Some("控制端没有回 AUTH".into());
@@ -150,14 +183,17 @@ pub fn host_handshake_on_sender(
         let Some((pkt, from)) = tx.recv_raw_from(500) else {
             continue;
         };
-        let trusted: Vec<[u8; 32]> = trust.list().iter().map(|d| d.pubkey).collect();
-        let mut hh = HostHandshake::new(id, trusted, code.clone());
+        let mut hh = HostHandshake::new(id, policy_from_trust(trust, code.clone()));
         let reply = match hh.on_hello(&pkt) {
             Ok(r) => r,
             Err(_) => continue, // 不是握手包
         };
-        tx.send_raw_to(&reply, from)
+        tx.send_raw_to(reply.bytes(), from)
             .map_err(|e| format!("发送 REPLY 失败: {e}"))?;
+        if reply.is_reject() {
+            last_err = Some("本机已关闭远程控制".into());
+            continue;
+        }
 
         let Some((auth_pkt, from2)) = tx.recv_raw_from(3000) else {
             last_err = Some("控制端没有回 AUTH".into());

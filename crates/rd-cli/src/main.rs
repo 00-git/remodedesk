@@ -331,7 +331,7 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         "crypto" => {
-            use rd_core::handshake::{ClientHandshake, HostHandshake};
+            use rd_core::handshake::{ClientHandshake, HelloReply, HostHandshake, HostPolicy};
             use rd_core::identity::Identity;
 
             println!("=== 握手演示（本机两端，真实密码学运算）===");
@@ -340,12 +340,33 @@ fn main() -> std::process::ExitCode {
             println!("被控端识别码  {}", host_id.device_id());
             println!("控制端识别码  {}", client_id.device_id());
 
+            let client_pub = client_id.public_key();
             let mut client = ClientHandshake::new(&client_id, None).expect("client");
-            let mut host = HostHandshake::new(&host_id, vec![client_id.public_key()], None);
+            let mut host = HostHandshake::new(
+                &host_id,
+                HostPolicy {
+                    allow_control: true,
+                    codes: vec![],
+                    trusted: vec![rd_core::access::PairedDevice {
+                        id: rd_core::identity::format_id(&client_pub).replace(' ', ""),
+                        name: "演示设备".into(),
+                        pk: client_pub.iter().map(|b| format!("{b:02x}")).collect(),
+                        added: 0,
+                        permission: rd_core::trust::Permission::Control,
+                        assist: false,
+                    }],
+                },
+            );
 
             let hello = client.hello();
             println!("1. HELLO   {} 字节", hello.len());
-            let reply = host.on_hello(&hello).expect("reply");
+            let reply = match host.on_hello(&hello).expect("reply") {
+                HelloReply::Challenge(v) => v,
+                HelloReply::Reject(_) => {
+                    eprintln!("被控端拒绝：总开关已关闭");
+                    return std::process::ExitCode::from(1);
+                }
+            };
             println!("2. REPLY   {} 字节", reply.len());
             let auth = client.on_reply(&reply).expect("auth");
             println!("3. AUTH    {} 字节", auth.len());

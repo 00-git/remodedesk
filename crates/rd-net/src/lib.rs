@@ -864,7 +864,7 @@ impl UdpReceiver {
 #[cfg(test)]
 mod secure_tests {
     use super::*;
-    use rd_core::handshake::{ClientHandshake, HostHandshake};
+    use rd_core::handshake::{ClientHandshake, HelloReply, HostHandshake, HostPolicy};
     use rd_core::identity::Identity;
     use std::sync::Arc;
 
@@ -872,9 +872,27 @@ mod secure_tests {
     fn handshake_pair() -> (rd_core::handshake::Session, rd_core::handshake::Session) {
         let host_id = Identity::from_seed(&[7u8; 32]);
         let client_id = Identity::from_seed(&[8u8; 32]);
+        let client_pub = client_id.public_key();
         let mut ch = ClientHandshake::new(&client_id, None).unwrap();
-        let mut hh = HostHandshake::new(&host_id, vec![client_id.public_key()], None);
-        let reply = hh.on_hello(&ch.hello()).unwrap();
+        let mut hh = HostHandshake::new(
+            &host_id,
+            HostPolicy {
+                allow_control: true,
+                codes: vec![],
+                trusted: vec![rd_core::access::PairedDevice {
+                    id: rd_core::identity::format_id(&client_pub).replace(' ', ""),
+                    name: "测试设备".into(),
+                    pk: client_pub.iter().map(|b| format!("{b:02x}")).collect(),
+                    added: 0,
+                    permission: rd_core::trust::Permission::Control,
+                    assist: false,
+                }],
+            },
+        );
+        let reply = match hh.on_hello(&ch.hello()).unwrap() {
+            HelloReply::Challenge(v) => v,
+            HelloReply::Reject(_) => panic!("不应被拒绝"),
+        };
         let auth = ch.on_reply(&reply).unwrap();
         let (ok, outcome) = hh.on_auth(&auth);
         let outcome = outcome.expect("host ok");

@@ -389,12 +389,61 @@ impl ClientHandshake {
 
 // ---------------------------------------------------------------- 服务端
 
+/// 验证码类型：临时码用成功一次就轮换，固定码由用户设定
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeKind {
+    Temp,
+    Fixed,
+}
+
+/// 一个可接受的验证码
+#[derive(Debug, Clone)]
+pub struct CodeSpec {
+    pub kind: CodeKind,
+    pub code: String,
+}
+
+/// 被控端准入策略：每次握手由调用方现读现给
+#[derive(Debug, Clone, Default)]
+pub struct HostPolicy {
+    /// 总开关；关闭时连 HELLO 都不接
+    pub allow_control: bool,
+    /// 可接受的验证码；协助关闭时留空
+    pub codes: Vec<CodeSpec>,
+    /// 已配对设备
+    pub trusted: Vec<crate::access::PairedDevice>,
+}
+
+/// `on_hello` 的两种结果
+pub enum HelloReply {
+    /// 继续握手，返回要发回的 REPLY
+    Challenge(Vec<u8>),
+    /// 直接拒绝，返回要发回的 FAIL
+    Reject(Vec<u8>),
+}
+
+impl HelloReply {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            HelloReply::Challenge(v) | HelloReply::Reject(v) => v,
+        }
+    }
+
+    pub fn is_reject(&self) -> bool {
+        matches!(self, HelloReply::Reject(_))
+    }
+}
+
 pub struct HostOutcome {
     pub session: Session,
     /// 对端身份公钥（首次配对时调用方应写入授权列表）
     pub peer_pubkey: [u8; 32],
-    /// true = 这次是靠配对码进来的，调用方应把对端加入授权列表
+    /// true = 这次是靠验证码进来的，调用方应把对端加入授权列表
     pub newly_paired: bool,
+    /// 靠哪种码进来的；已配对设备为 None
+    pub code_kind: Option<CodeKind>,
+    /// 已配对设备的权限；新设备由调用方按 assist_permission 决定
+    pub permission: Option<crate::trust::Permission>,
 }
 
 enum HostState {
@@ -412,30 +461,49 @@ enum HostState {
 pub struct HostHandshake {
     seed: [u8; 32],
     identity_pub: [u8; 32],
-    trusted_keys: Vec<[u8; 32]>,
-    current_code: Option<String>,
+    allow_control: bool,
+    codes: Vec<CodeSpec>,
+    /// 从策略里解出来的公钥与权限
+    trusted: Vec<([u8; 32], crate::trust::Permission)>,
     state: HostState,
 }
 
 impl HostHandshake {
-    pub fn new(
-        identity: &Identity,
-        trusted_keys: Vec<[u8; 32]>,
-        current_code: Option<String>,
-    ) -> Self {
-        Self {
+    pub fn new(identity: &Identity, policy: HostPolicy) -> Self {
+        let mut hs = Self {
             seed: identity.seed(),
             identity_pub: identity.public_key(),
-            trusted_keys,
-            current_code,
+            allow_control: policy.allow_control,
+            codes: policy.codes,
+            trusted: Vec::new(),
             state: HostState::WaitingHello,
-        }
+        };
+        hs.set_trusted(policy.trusted);
+        hs
     }
 
-    /// 处理 HELLO，返回 REPLY
-    pub fn on_hello(&mut self, buf: &[u8]) -> Result<Vec<u8>, HandshakeError> {
+    /// 换一份策略（调用方每轮 HELLO 前调用，让开关立刻生效）
+    pub fn update_policy(&mut self, policy: HostPolicy) {
+        self.allow_control = policy.allow_control;
+        self.codes = policy.codes;
+        self.set_trusted(policy.trusted);
+    }
+
+    fn set_trusted(&mut self, devices: Vec<crate::access::PairedDevice>) {
+        self.trusted = devices
+            .iter()
+            .filter_map(|d| d.pubkey_bytes().map(|pk| (pk, d.permission)))
+            .collect();
+    }
+
+    /// 处理 HELLO
+    pub fn on_hello(&mut self, buf: &[u8]) -> Result<HelloReply, HandshakeError> {
         if !matches!(self.state, HostState::WaitingHello) {
             return Err(HandshakeError::OutOfOrder);
+        }
+        if !self.allow_control {
+            // 明确回 FAIL：静默丢弃会让对端白等，也分不清"没开服务"和"被拒绝"
+            return Ok(HelloReply::Reject(encode_fail("本机已关闭远程控制")));
         }
         let hello = Hello::decode(buf)?;
         let mut eph = [0u8; 32];
@@ -458,20 +526,22 @@ impl HostHandshake {
         let shared = s_secret
             .diffie_hellman(&X25519Public::from(hello.c_eph))
             .to_bytes();
-        let trusted = self.trusted_keys.contains(&hello.client_pub);
+        let trusted = self.trusted.iter().any(|(pk, _)| pk == &hello.client_pub);
         self.state = HostState::WaitingAuth {
             client_pub: hello.client_pub,
             transcript: t,
             shared,
             trusted,
         };
-        Ok(Reply {
-            server_pub: self.identity_pub,
-            s_eph,
-            nonce_s,
-            sig,
-        }
-        .encode())
+        Ok(HelloReply::Challenge(
+            Reply {
+                server_pub: self.identity_pub,
+                s_eph,
+                nonce_s,
+                sig,
+            }
+            .encode(),
+        ))
     }
 
     /// 处理 AUTH：成功返回 (要回给客户端的报文, 结果)
@@ -505,19 +575,29 @@ impl HostHandshake {
         }
 
         let mut newly_paired = false;
+        let mut code_kind = None;
         if !trusted {
-            let Some(expected) = self.current_code.as_ref() else {
+            if self.codes.is_empty() {
                 return (encode_fail("这台设备没有被授权"), Err(HandshakeError::NotTrusted));
-            };
+            }
             let Some(proof) = auth.proof else {
                 return (encode_fail("首次连接需要配对码"), Err(HandshakeError::BadCode));
             };
-            let want = pairing_proof(expected, &t);
-            if proof != want {
+            let hit = self
+                .codes
+                .iter()
+                .find(|spec| pairing_proof(&spec.code, &t) == proof);
+            let Some(spec) = hit else {
                 return (encode_fail("配对码不正确"), Err(HandshakeError::BadCode));
-            }
+            };
             newly_paired = true;
+            code_kind = Some(spec.kind);
         }
+        let permission = self
+            .trusted
+            .iter()
+            .find(|(pk, _)| pk == &client_pub)
+            .map(|(_, p)| *p);
 
         let session = make_session(&shared, &t, client_pub);
         (
@@ -526,6 +606,8 @@ impl HostHandshake {
                 session,
                 peer_pubkey: client_pub,
                 newly_paired,
+                code_kind,
+                permission,
             }),
         )
     }
@@ -534,12 +616,44 @@ impl HostHandshake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::PairedDevice;
+    use crate::trust::Permission;
 
-    fn pair_ok_client(code: Option<&str>) -> (Identity, Identity, ClientHandshake) {
-        let host = Identity::from_seed(&[11u8; 32]);
-        let client = Identity::from_seed(&[22u8; 32]);
-        let ch = ClientHandshake::new(&client, code.map(|c| c.to_string())).expect("client");
-        (host, client, ch)
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn paired(pubkey: [u8; 32], permission: Permission) -> PairedDevice {
+        PairedDevice {
+            id: crate::identity::format_id(&pubkey).replace(' ', ""),
+            name: "测试设备".into(),
+            pk: hex(&pubkey),
+            added: 1,
+            permission,
+            assist: false,
+        }
+    }
+
+    fn policy(trusted: Vec<PairedDevice>, codes: Vec<CodeSpec>) -> HostPolicy {
+        HostPolicy {
+            allow_control: true,
+            codes,
+            trusted,
+        }
+    }
+
+    fn spec(kind: CodeKind, value: &str) -> CodeSpec {
+        CodeSpec {
+            kind,
+            code: value.to_string(),
+        }
+    }
+
+    fn challenge(r: HelloReply) -> Vec<u8> {
+        match r {
+            HelloReply::Challenge(v) => v,
+            HelloReply::Reject(_) => panic!("不应该被拒绝"),
+        }
     }
 
     #[test]
@@ -547,26 +661,27 @@ mod tests {
         let host_id = Identity::from_seed(&[11u8; 32]);
         let client_id = Identity::from_seed(&[22u8; 32]);
         let mut client = ClientHandshake::new(&client_id, None).expect("client");
-        let mut host = HostHandshake::new(&host_id, vec![client_id.public_key()], None);
+        let mut host = HostHandshake::new(
+            &host_id,
+            policy(vec![paired(client_id.public_key(), Permission::Full)], vec![]),
+        );
 
-        let hello = client.hello();
-        let reply = host.on_hello(&hello).expect("reply");
+        let reply = challenge(host.on_hello(&client.hello()).expect("reply"));
         let auth = client.on_reply(&reply).expect("auth");
         let (ok, outcome) = host.on_auth(&auth);
         let outcome = outcome.expect("host outcome");
         assert!(!outcome.newly_paired);
         assert_eq!(outcome.peer_pubkey, client_id.public_key());
+        assert_eq!(outcome.permission, Some(Permission::Full));
+        assert_eq!(outcome.code_kind, None);
 
         let cs = client.on_ok(&ok).expect("client session");
         assert_eq!(cs.peer_pubkey, host_id.public_key());
 
-        // 双向加密通信
         let ct = cs.seal_c2s(1, b"kb event").unwrap();
         assert_eq!(outcome.session.open_c2s(1, &ct).unwrap(), b"kb event");
         let ct2 = outcome.session.seal_s2c(1, b"frame header").unwrap();
         assert_eq!(cs.open_s2c(1, &ct2).unwrap(), b"frame header");
-
-        // 错误的序号解不开（防重放）
         assert!(outcome.session.open_c2s(2, &ct).is_none());
     }
 
@@ -575,8 +690,11 @@ mod tests {
         let host_id = Identity::from_seed(&[31u8; 32]);
         let client_id = Identity::from_seed(&[32u8; 32]);
         let mut client = ClientHandshake::new(&client_id, None).unwrap();
-        let mut host = HostHandshake::new(&host_id, vec![client_id.public_key()], None);
-        let reply = host.on_hello(&client.hello()).unwrap();
+        let mut host = HostHandshake::new(
+            &host_id,
+            policy(vec![paired(client_id.public_key(), Permission::Control)], vec![]),
+        );
+        let reply = challenge(host.on_hello(&client.hello()).unwrap());
         let auth = client.on_reply(&reply).unwrap();
         let (ok, outcome) = host.on_auth(&auth);
         let session = client.on_ok(&ok).unwrap();
@@ -593,26 +711,78 @@ mod tests {
         let host_id = Identity::from_seed(&[41u8; 32]);
         let client_id = Identity::from_seed(&[42u8; 32]);
         let mut client = ClientHandshake::new(&client_id, None).unwrap();
-        let mut host = HostHandshake::new(&host_id, vec![], None);
-        let reply = host.on_hello(&client.hello()).unwrap();
+        let mut host = HostHandshake::new(&host_id, policy(vec![], vec![]));
+        let reply = challenge(host.on_hello(&client.hello()).unwrap());
         let auth = client.on_reply(&reply).unwrap();
         let (_, outcome) = host.on_auth(&auth);
         assert_eq!(outcome.err(), Some(HandshakeError::NotTrusted));
     }
 
     #[test]
-    fn pairing_code_works_and_marks_newly_paired() {
+    fn control_disabled_rejects_at_hello() {
+        let host_id = Identity::from_seed(&[43u8; 32]);
+        let client_id = Identity::from_seed(&[44u8; 32]);
+        let mut client = ClientHandshake::new(&client_id, Some("123456".into())).unwrap();
+        let mut host = HostHandshake::new(
+            &host_id,
+            HostPolicy {
+                allow_control: false,
+                codes: vec![spec(CodeKind::Temp, "123456")],
+                trusted: vec![paired(client_id.public_key(), Permission::Control)],
+            },
+        );
+
+        let hello = client.hello();
+        let reply = host.on_hello(&hello).unwrap();
+        assert!(reply.is_reject(), "总开关关闭时必须拒绝");
+        assert!(client.on_reply(reply.bytes()).is_err());
+        // 状态没被推进：再来一次仍然拒绝
+        assert!(host.on_hello(&hello).unwrap().is_reject());
+    }
+
+    #[test]
+    fn allowed_policy_gets_challenge() {
+        let host_id = Identity::from_seed(&[45u8; 32]);
+        let client_id = Identity::from_seed(&[46u8; 32]);
+        let mut client = ClientHandshake::new(&client_id, None).unwrap();
+        let mut host = HostHandshake::new(
+            &host_id,
+            policy(vec![paired(client_id.public_key(), Permission::ViewOnly)], vec![]),
+        );
+        assert!(!host.on_hello(&client.hello()).unwrap().is_reject());
+    }
+
+    #[test]
+    fn temp_code_marks_newly_paired_with_kind() {
         let host_id = Identity::from_seed(&[51u8; 32]);
         let client_id = Identity::from_seed(&[52u8; 32]);
         let mut client = ClientHandshake::new(&client_id, Some("123456".into())).unwrap();
-        let mut host = HostHandshake::new(&host_id, vec![], Some("123456".into()));
-        let reply = host.on_hello(&client.hello()).unwrap();
+        let mut host =
+            HostHandshake::new(&host_id, policy(vec![], vec![spec(CodeKind::Temp, "123456")]));
+        let reply = challenge(host.on_hello(&client.hello()).unwrap());
         let auth = client.on_reply(&reply).unwrap();
         let (ok, outcome) = host.on_auth(&auth);
         let outcome = outcome.expect("配对应该成功");
         assert!(outcome.newly_paired);
+        assert_eq!(outcome.code_kind, Some(CodeKind::Temp));
+        assert_eq!(outcome.permission, None, "新设备的权限由调用方决定");
         assert_eq!(outcome.peer_pubkey, client_id.public_key());
         client.on_ok(&ok).expect("client session");
+    }
+
+    #[test]
+    fn fixed_code_is_reported_as_fixed() {
+        let host_id = Identity::from_seed(&[53u8; 32]);
+        let client_id = Identity::from_seed(&[54u8; 32]);
+        let mut client = ClientHandshake::new(&client_id, Some("654321".into())).unwrap();
+        let mut host =
+            HostHandshake::new(&host_id, policy(vec![], vec![spec(CodeKind::Fixed, "654321")]));
+        let reply = challenge(host.on_hello(&client.hello()).unwrap());
+        let auth = client.on_reply(&reply).unwrap();
+        let (_, outcome) = host.on_auth(&auth);
+        let outcome = outcome.unwrap();
+        assert!(outcome.newly_paired);
+        assert_eq!(outcome.code_kind, Some(CodeKind::Fixed));
     }
 
     #[test]
@@ -620,14 +790,60 @@ mod tests {
         let host_id = Identity::from_seed(&[61u8; 32]);
         let client_id = Identity::from_seed(&[62u8; 32]);
         let mut client = ClientHandshake::new(&client_id, Some("000000".into())).unwrap();
-        let mut host = HostHandshake::new(&host_id, vec![], Some("123456".into()));
-        let reply = host.on_hello(&client.hello()).unwrap();
+        let mut host =
+            HostHandshake::new(&host_id, policy(vec![], vec![spec(CodeKind::Temp, "123456")]));
+        let reply = challenge(host.on_hello(&client.hello()).unwrap());
         let auth = client.on_reply(&reply).unwrap();
         let (fail, outcome) = host.on_auth(&auth);
         assert_eq!(outcome.err(), Some(HandshakeError::BadCode));
-        // 客户端收到 FAIL 后应报配对码错误
         let e = client.on_ok(&fail).err();
         assert_eq!(e, Some(HandshakeError::BadCode));
+    }
+
+    #[test]
+    fn rotated_code_no_longer_works() {
+        let host_id = Identity::from_seed(&[63u8; 32]);
+        let client_id = Identity::from_seed(&[64u8; 32]);
+        // 用户手里是旧码，被控端已经轮换成新码
+        let mut client = ClientHandshake::new(&client_id, Some("111111".into())).unwrap();
+        let mut host =
+            HostHandshake::new(&host_id, policy(vec![], vec![spec(CodeKind::Temp, "222222")]));
+        let reply = challenge(host.on_hello(&client.hello()).unwrap());
+        let auth = client.on_reply(&reply).unwrap();
+        let (_, outcome) = host.on_auth(&auth);
+        assert_eq!(outcome.err(), Some(HandshakeError::BadCode));
+    }
+
+    #[test]
+    fn update_policy_takes_effect_immediately() {
+        let host_id = Identity::from_seed(&[65u8; 32]);
+        let client_id = Identity::from_seed(&[66u8; 32]);
+        let mut client = ClientHandshake::new(&client_id, None).unwrap();
+        // 实际使用时每个 HELLO 都重建状态机，这里模拟同一实例被换了策略
+        let mut host = HostHandshake::new(
+            &host_id,
+            policy(vec![paired(client_id.public_key(), Permission::Control)], vec![]),
+        );
+        host.update_policy(HostPolicy {
+            allow_control: false,
+            codes: vec![],
+            trusted: vec![paired(client_id.public_key(), Permission::Control)],
+        });
+        assert!(host.on_hello(&client.hello()).unwrap().is_reject());
+    }
+
+    #[test]
+    fn broken_pubkey_in_policy_is_skipped() {
+        let host_id = Identity::from_seed(&[67u8; 32]);
+        let client_id = Identity::from_seed(&[68u8; 32]);
+        let mut client = ClientHandshake::new(&client_id, None).unwrap();
+        let mut broken = paired(client_id.public_key(), Permission::Control);
+        broken.pk = "zz".into();
+        let mut host = HostHandshake::new(&host_id, policy(vec![broken], vec![]));
+        let reply = challenge(host.on_hello(&client.hello()).unwrap());
+        let auth = client.on_reply(&reply).unwrap();
+        let (_, outcome) = host.on_auth(&auth);
+        assert_eq!(outcome.err(), Some(HandshakeError::NotTrusted));
     }
 
     #[test]
@@ -635,8 +851,11 @@ mod tests {
         let host_id = Identity::from_seed(&[71u8; 32]);
         let client_id = Identity::from_seed(&[72u8; 32]);
         let mut client = ClientHandshake::new(&client_id, None).unwrap();
-        let mut host = HostHandshake::new(&host_id, vec![client_id.public_key()], None);
-        let mut reply = host.on_hello(&client.hello()).unwrap();
+        let mut host = HostHandshake::new(
+            &host_id,
+            policy(vec![paired(client_id.public_key(), Permission::Control)], vec![]),
+        );
+        let mut reply = challenge(host.on_hello(&client.hello()).unwrap());
         let last = reply.len() - 1;
         reply[last] ^= 0x01;
         assert_eq!(client.on_reply(&reply).err(), Some(HandshakeError::BadSignature));
