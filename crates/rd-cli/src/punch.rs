@@ -14,8 +14,6 @@ const PROBE: &[u8] = b"RDPNCH";
 pub struct PunchResult {
     /// 打洞成功后，对端在**本机看来**的地址（用它发流）
     pub peer: SocketAddr,
-    /// 对端看到的我方地址
-    pub mine: SocketAddr,
 }
 
 /// 绑定本地端口并询问 STUN，返回 (socket, 公网地址, 本地地址)。
@@ -77,7 +75,7 @@ pub fn punch(
                     // 不能要求"再收一次确认"——先成功的一方会退出、关掉 socket，
                     // 另一方就永远收不到了。
                     let _ = sock.send_to(b"RDPNOK", from);
-                    return Ok(PunchResult { peer: from, mine: from });
+                    return Ok(PunchResult { peer: from });
                 }
             }
             Err(_) => {}

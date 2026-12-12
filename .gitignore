@@ -1,21 +1,34 @@
+# 只提交代码。以下全部排除。
+
+# 构建产物
 /target
-/.toolchain
 *.pdb
 *.exe
 *.lib
 *.dll
+*.zip
+*.log
+*.etl
+*.h264
+
+# 本地工具链（便携 mingw / gh 等，964MB）
+/.toolchain
+
+# 编辑器
 .vscode/
 .idea/
-*.log
 
 # 调试产物
 *.png
 *.jpg
-*.h264
-*.log
-*.etl
+*.bmp
 
-
-# 本地分析笔记（不进仓库）
+# 本地分析笔记与备份（不进仓库）
 notes/
+*.bak
+*.orig
 
+# 本地临时目录
+/tmp/
+/scratch/
+/.cache/

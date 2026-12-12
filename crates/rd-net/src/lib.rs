@@ -335,10 +335,6 @@ pub struct UdpSender {
     pub bytes_sent: u64,
     /// 握手完成后的会话密钥；设置后帧与控制包全部加密
     session: Option<std::sync::Arc<rd_core::handshake::Session>>,
-    /// 发往控制端的控制包计数器
-    ctl_out: std::cell::Cell<u64>,
-    /// 已接受的控制包计数器（防重放）
-    ctl_in_last: std::cell::Cell<u64>,
 }
 
 /// 接收端喊「给我一个 IDR」用的控制包。
@@ -362,8 +358,6 @@ impl UdpSender {
             packets_sent: 0,
             bytes_sent: 0,
             session: None,
-            ctl_out: std::cell::Cell::new(0),
-            ctl_in_last: std::cell::Cell::new(0),
         })
     }
 
@@ -408,8 +402,6 @@ impl UdpSender {
             packets_sent: 0,
             bytes_sent: 0,
             session: None,
-            ctl_out: std::cell::Cell::new(0),
-            ctl_in_last: std::cell::Cell::new(0),
         })
     }
 
@@ -671,7 +663,7 @@ pub struct UdpReceiver {
     offset_samples: Vec<(u64, i64)>,
     /// 握手完成后的会话密钥；设置后只接受加密包
     session: Option<std::sync::Arc<rd_core::handshake::Session>>,
-    ctl_out: std::cell::Cell<u64>,
+    /// 已接受的控制包计数器（防重放，UdpReceiver 侧使用）
     ctl_in_last: std::cell::Cell<u64>,
 }
 
@@ -692,7 +684,6 @@ impl UdpReceiver {
             clock_offset_us: 0,
             offset_samples: Vec::new(),
             session: None,
-            ctl_out: std::cell::Cell::new(0),
             ctl_in_last: std::cell::Cell::new(0),
         })
     }

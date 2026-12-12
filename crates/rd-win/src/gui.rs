@@ -22,8 +22,8 @@ const ID_VIDEO: usize = 1007;
 const ID_IDCODE: usize = 1006;
 
 struct Ctx {
-    hwnd: HWND,
-    device_id: String,
+    /// 只在创建时用到的信息，构造完即可丢弃
+    _reserved: (),
 }
 
 static mut CTX: Option<Ctx> = None;
@@ -62,10 +62,7 @@ pub fn run(device_id: String) -> Result<()> {
             None,
         )?;
 
-        CTX = Some(Ctx {
-            hwnd,
-            device_id: device_id.clone(),
-        });
+        CTX = Some(Ctx { _reserved: () });
 
         // ---- 控件 ----
         make_static(hwnd, 16, 16, 480, 22, &format!("本机识别码：{device_id}"), ID_IDCODE);
@@ -101,17 +98,17 @@ pub fn run(device_id: String) -> Result<()> {
 
         make_log(hwnd, 16, 328, 486, 110);
 
-        ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, SW_SHOW);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            TranslateMessage(&msg);
+            let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
     Ok(())
 }
 
-unsafe fn make_static(parent: HWND, x: i32, y: i32, w: i32, h: i32, text: &str, id: usize) {
+unsafe fn make_static(parent: HWND, x: i32, y: i32, w: i32, h: i32, text: &str, id: usize) { unsafe {
     let wide = to_wide(text);
     CreateWindowExW(
         WINDOW_EX_STYLE::default(),
@@ -130,9 +127,9 @@ unsafe fn make_static(parent: HWND, x: i32, y: i32, w: i32, h: i32, text: &str, 
         None,
     )
     .ok();
-}
+}}
 
-unsafe fn make_edit(parent: HWND, x: i32, y: i32, w: i32, h: i32, id: usize, text: &str) {
+unsafe fn make_edit(parent: HWND, x: i32, y: i32, w: i32, h: i32, id: usize, text: &str) { unsafe {
     let wide = to_wide(text);
     CreateWindowExW(
         WS_EX_CLIENTEDGE,
@@ -151,9 +148,9 @@ unsafe fn make_edit(parent: HWND, x: i32, y: i32, w: i32, h: i32, id: usize, tex
         None,
     )
     .ok();
-}
+}}
 
-unsafe fn make_log(parent: HWND, x: i32, y: i32, w: i32, h: i32) {
+unsafe fn make_log(parent: HWND, x: i32, y: i32, w: i32, h: i32) { unsafe {
     CreateWindowExW(
         WS_EX_CLIENTEDGE,
         w!("EDIT"),
@@ -175,9 +172,9 @@ unsafe fn make_log(parent: HWND, x: i32, y: i32, w: i32, h: i32) {
         None,
     )
     .ok();
-}
+}}
 
-unsafe fn make_button(parent: HWND, x: i32, y: i32, w: i32, h: i32, text: &str, id: usize) {
+unsafe fn make_button(parent: HWND, x: i32, y: i32, w: i32, h: i32, text: &str, id: usize) { unsafe {
     let wide = to_wide(text);
     CreateWindowExW(
         WINDOW_EX_STYLE::default(),
@@ -196,16 +193,16 @@ unsafe fn make_button(parent: HWND, x: i32, y: i32, w: i32, h: i32, text: &str, 
         None,
     )
     .ok();
-}
+}}
 
-unsafe fn get_text(hwnd: HWND, id: usize) -> String {
+unsafe fn get_text(hwnd: HWND, id: usize) -> String { unsafe {
     let h = GetDlgItem(Some(hwnd), id as i32).unwrap_or_default();
     let mut buf = [0u16; 512];
     let n = GetWindowTextW(h, &mut buf);
     String::from_utf16_lossy(&buf[..n as usize])
-}
+}}
 
-unsafe fn append_log(hwnd: HWND, line: &str) {
+unsafe fn append_log(hwnd: HWND, line: &str) { unsafe {
     let h = match GetDlgItem(Some(hwnd), ID_LOG as i32) {
         Ok(h) => h,
         Err(_) => return,
@@ -221,13 +218,13 @@ unsafe fn append_log(hwnd: HWND, line: &str) {
     SetWindowTextW(h, PCWSTR(wide.as_ptr())).ok();
     // 滚到底
     SendMessageW(h, 0x0115, Some(WPARAM(0)), Some(LPARAM(-1)));
-}
+}}
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT { unsafe {
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xffff;
@@ -308,9 +305,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
-}
+}}
 
-unsafe fn spawn_self(args: &[String], hwnd: HWND) {
+unsafe fn spawn_self(args: &[String], hwnd: HWND) { unsafe {
     let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("rd.exe"));
     match std::process::Command::new(&exe).args(args).spawn() {
         Ok(child) => {
@@ -320,7 +317,7 @@ unsafe fn spawn_self(args: &[String], hwnd: HWND) {
             append_log(hwnd, &format!("启动失败：{e}"));
         }
     }
-}
+}}
 
 /// 生成 6 位配对码（时间纳秒低位，仅用于一次配对）
 pub fn gen_code() -> String {
@@ -331,9 +328,9 @@ pub fn gen_code() -> String {
     format!("{:06}", (nanos as u64 % 900_000) + 100_000)
 }
 
-unsafe fn set_text(hwnd: HWND, id: usize, text: &str) {
+unsafe fn set_text(hwnd: HWND, id: usize, text: &str) { unsafe {
     if let Ok(h) = GetDlgItem(Some(hwnd), id as i32) {
         let wide = to_wide(text);
         SetWindowTextW(h, PCWSTR(wide.as_ptr())).ok();
     }
-}
+}}

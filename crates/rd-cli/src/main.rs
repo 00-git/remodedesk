@@ -736,9 +736,8 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32>) -
     } else {
         rd_net::UdpSender::connect(addr)?
     };
-    #[allow(unused_mut)]
-    let mut allow_input = true;
-    let mut inputs_denied = 0u64;
+    // 目前没有权限门禁，输入一律注入；等 #31 落地后再按权限过滤
+    let allow_input = true;
 
     // 音频采集：起一个线程抓系统声音，主循环负责发（socket 不能跨线程抢）
     let is_host = host_session.is_some();
@@ -787,8 +786,9 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32>) -
     let mut bytes = 0u64;
     let mut packets = 0u64;
     let mut keyframes = 0u64;
-    let mut last_len = 0u64;
-    let mut last_key = false;
+    // 由编码分支赋值，随后立刻用于字节统计（不用初始化）
+    let mut last_len: u64;
+    let mut last_key: bool;
 
     let mut force_key = false;
     let mut inputs = 0u64;
@@ -804,7 +804,7 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32>) -
     let fps_cap = fps_arg.unwrap_or(60).clamp(10, 240) as u64;
     // 实际节奏由接收端反馈决定（初始 60，收到反馈后按对方处理能力调整）
     let mut target_fps = fps_cap;
-    let frame_interval = std::time::Duration::from_millis(1000 / fps_cap);
+    let _frame_interval = std::time::Duration::from_millis(1000 / fps_cap);
     let mut next_slot: Option<std::time::Instant> = None;
 
     while n < frames {
@@ -826,8 +826,6 @@ fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32>) -
             if allow_input {
                 rd_win::input::inject(&ev);
                 inputs += 1;
-            } else {
-                inputs_denied += 1;
             }
         }
         }
@@ -1141,7 +1139,6 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let mut lat_sum = 0f64;
     let mut lat_n = 0u64;
     let mut lat_max = 0f64;
-    let mut dec_sum = 0f64;
     let mut dec_max = 0f64;
     let mut dec_n = 0u64;
     // 窗口缩小显示时 GDI 缩放开销很大，隔帧绘制避免积压
@@ -1326,8 +1323,7 @@ fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 let dec_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                dec_sum += dec_ms;
-                if dec_ms > dec_max {
+                    if dec_ms > dec_max {
                     dec_max = dec_ms;
                 }
                 if lat_n > 0 && lat_n % 60 == 0 && dec_n < lat_n {
@@ -1380,7 +1376,7 @@ fn recv(port: u16, path: &str, want: u64) -> Result<(), Box<dyn std::error::Erro
     let mut prev_seq: Option<u32> = None;
     let mut last_frame_at: Option<std::time::Instant> = None;
     let mut keyframes = 0u64;
-    let mut audio_frames = 0u64;
+    let _audio_frames = 0u64;
     let mut synced = false; // 收到第一个关键帧之前，写出去也是废的
     let mut printed_first = false;
     let mut last_req = std::time::Instant::now();

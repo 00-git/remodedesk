@@ -55,7 +55,7 @@ pub fn list_encoders() -> Vec<(String, String)> {
 }
 
 #[cfg(windows)]
-unsafe fn describe(act: &windows::Win32::Media::MediaFoundation::IMFActivate) -> Option<String> {
+unsafe fn describe(act: &windows::Win32::Media::MediaFoundation::IMFActivate) -> Option<String> { unsafe {
     use windows::Win32::Media::MediaFoundation::*;
 
     let attrs: IMFAttributes = windows::core::Interface::cast(act).ok()?;
@@ -83,7 +83,7 @@ unsafe fn describe(act: &windows::Win32::Media::MediaFoundation::IMFActivate) ->
         name.push_str(&format!(" hwurl={}", url.trim_end_matches('\0')));
     }
     Some(name)
-}
+}}
 
 /// 编码器占位：实现完整之前明确报错，避免静默失败。
 pub struct MfEncoder;

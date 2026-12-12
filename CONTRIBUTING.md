@@ -7,8 +7,32 @@ main        只放发布版本。任何提交进 main 都必须来自 develop �
  ↑
 develop     集成分支。功能分支都并到这里，CI 全绿才允许合并
  ↑
-feature/*   一个工单一条分支，从 develop 切出，完成后 PR 回 develop
+feature/*   一个功能一条分支，从 develop 切出，完成后 PR 回 develop
 ```
+
+### 什么时候该开分支
+
+**分支的用途是给将来留一个可以整体回退的位置，不是为了隔离每一次改动。**
+
+只有满足「将来可能想整块撤销」或「完工前会长期存在」的事情才开分支：
+
+- 一个功能，对应一张工单，做完就能验证效果（比如「音频传输」「界面重构」）
+- 一次会动多个模块、且中途可能推翻重来的改造
+- 需要并行开发的几条线互不干扰
+
+以下情况**直接提交到 develop**，不要开分支：
+
+- 文档修改、拼写修正、注释整理
+- `.gitignore`、CI 配置这类仓库维护
+- 单文件内的死代码清理、编译警告修复
+- 一两行就能改完且不影响行为的修补
+- 任何预计一次提交就能完成的事
+
+判断标准很简单：**如果分支上只会有 1~2 个提交，那就不该开分支。**
+这些改动直接进 develop，`git log` 本身就能回退到任意一次提交。
+
+反面例子：为「删除一个未使用的方法」单独开分支、单独提 PR，等于给仓库制造噪音，
+真正的功能分支反而被淹没。
 
 ### 分支命名
 
@@ -17,7 +41,8 @@ feature/*   一个工单一条分支，从 develop 切出，完成后 PR 回 dev
 | `feature/` | 新功能 | `feature/audio-transport` |
 | `fix/` | 缺陷修复 | `fix/idle-screen-black` |
 | `perf/` | 性能优化 | `perf/nvenc-register-cache` |
-| `docs/` | 文档 | `docs/contributing` |
+| `refactor/` | 结构调整 | `refactor/split-cli-commands` |
+| `docs/` | 大范围文档整理 | `docs/readme-rewrite` |
 
 分支名带上工单号更利于回溯：`feature/22-audio-transport`。
 
@@ -26,6 +51,7 @@ feature/*   一个工单一条分支，从 develop 切出，完成后 PR 回 dev
 - `feature/*` → `develop`：**用 PR**，不要直接 push
 - `develop` → `main`：**只在发版时**，用 PR + tag
 - 禁止直接往 `main` 提交
+- 合并后由仓库设置自动删除源分支，不留残余
 
 ## 提交信息
 

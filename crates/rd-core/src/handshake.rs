@@ -419,12 +419,10 @@ pub struct HostOutcome {
 
 enum HostState {
     WaitingHello,
+    /// 等对端回 AUTH 期间保留的中间状态。
+    /// 临时公钥/nonce 已经揉进 transcript，这里只留继续计算需要的东西。
     WaitingAuth {
         client_pub: [u8; 32],
-        c_eph: [u8; 32],
-        nonce_c: [u8; 32],
-        s_eph: [u8; 32],
-        nonce_s: [u8; 32],
         transcript: [u8; 32],
         shared: [u8; 32],
         trusted: bool,
@@ -483,10 +481,6 @@ impl HostHandshake {
         let trusted = self.trusted_keys.contains(&hello.client_pub);
         self.state = HostState::WaitingAuth {
             client_pub: hello.client_pub,
-            c_eph: hello.c_eph,
-            nonce_c: hello.nonce_c,
-            s_eph,
-            nonce_s,
             transcript: t,
             shared,
             trusted,
@@ -508,10 +502,6 @@ impl HostHandshake {
         let st = std::mem::replace(&mut self.state, HostState::WaitingHello);
         let HostState::WaitingAuth {
             client_pub,
-            c_eph: _,
-            nonce_c: _,
-            s_eph: _,
-            nonce_s: _,
             transcript: t,
             shared,
             trusted,

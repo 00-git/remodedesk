@@ -346,11 +346,4 @@ impl GpuPresenter {
         Ok(())
     }
 
-    fn swapchain_size(&self) -> (u32, u32) {
-        unsafe {
-            let d = self.swapchain.GetDesc();
-            let _ = d;
-            (self.w, self.h)
-        }
-    }
 }

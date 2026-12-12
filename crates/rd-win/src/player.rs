@@ -3,7 +3,6 @@
 //! 目的是先把「能看到远端画面」这个闭环打通。软件解码 + CPU 转换不是最终形态，
 //! 閸氬酣娼版导姘床閹?Media Foundation / D3D11VA 绾兛娆㈢憴锝囩垳 + flip model 閸涘牏骞囬妴?
 
-use std::ffi::c_void;
 
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
@@ -16,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassW, SW_SHOW, ShowWindow, TranslateMessage, WM_KEYDOWN, WM_QUIT,
+    PeekMessageW, RegisterClassW, SW_SHOW, ShowWindow, TranslateMessage, WM_QUIT,
     WNDCLASSW, WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE,
 };
 
@@ -126,10 +125,6 @@ pub struct Player {
     present: Vec<u8>,
     pw: i32,
     ph: i32,
-    /// 缩放用的中间缓冲和边界表（避免每帧重新分配和做除法）
-    tmp: Vec<u8>,
-    col_bounds: Vec<usize>,
-    row_bounds: Vec<usize>,
     // 双缓冲：先画到后台位图再 BitBlt，避免闪烁
     back_dc: windows::Win32::Graphics::Gdi::HDC,
     back_bmp: windows::Win32::Graphics::Gdi::HBITMAP,
@@ -189,7 +184,7 @@ impl Player {
             )
         }
         .map_err(|e| e.to_string())?;
-        unsafe { ShowWindow(hwnd, SW_SHOW) };
+        unsafe { let _ = ShowWindow(hwnd, SW_SHOW); };
 
         // 作为子窗口时铺满父窗口的客户区，否则固定 1280x720 会溢出或留白
         if let Some(p) = parent {
@@ -242,9 +237,6 @@ impl Player {
             present: Vec::new(),
             pw: 0,
             ph: 0,
-            tmp: Vec::new(),
-            col_bounds: Vec::new(),
-            row_bounds: Vec::new(),
             back_dc: windows::Win32::Graphics::Gdi::HDC::default(),
             back_bmp: windows::Win32::Graphics::Gdi::HBITMAP::default(),
             back_w: 0,
@@ -270,7 +262,7 @@ impl Player {
                 return false;
             }
             unsafe {
-                TranslateMessage(&msg);
+                let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
@@ -621,90 +613,6 @@ impl Player {
         }
     }
 
-    /// 把解码出的 RGB 转成窗口尺寸的 BGRA，顺便做降采样
-    ///
-    /// 之前是把 1080p 原样交给 GDI 的 HALFTONE 去缩，实测 13ms
-    /// 自己做 box filter 只要 4~6ms，而且到 GDI 那边退化成 1:1 拷贝（~2ms）
-    fn build_present(&mut self) {
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(self.hwnd, &mut rect);
-        }
-        let cw = (rect.right - rect.left).max(1);
-        let chh = (rect.bottom - rect.top).max(1);
-        let fw = self.width as i32;
-        let fh = self.height as i32;
-        if fw <= 0 || fh <= 0 {
-            return;
-        }
-
-        self.present.resize((cw * chh * 4) as usize, 0);
-        self.pw = cw;
-        self.ph = chh;
-
-        if cw == fw && chh == fh {
-            for (src, dst) in self.rgb.chunks_exact(3).zip(self.present.chunks_exact_mut(4)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 255;
-            }
-            return;
-        }
-
-        // 两趟缩放：先水平缩到 cw，再垂直缩到 chh。
-        // 边界表只算一次，内层循环里没有除法和越界检查，比逐像素重算快 3 倍左右。
-        let fwu = fw as usize;
-        let fhu = fh as usize;
-        let cwu = cw as usize;
-        let chhu = chh as usize;
-
-        self.col_bounds.resize(cwu + 1, 0);
-        for dx in 0..=cwu {
-            self.col_bounds[dx] = ((dx as i64 * fwu as i64) / cwu as i64) as usize;
-        }
-        self.row_bounds.resize(chhu + 1, 0);
-        for dy in 0..=chhu {
-            self.row_bounds[dy] = ((dy as i64 * fhu as i64) / chhu as i64) as usize;
-        }
-
-        // 单趟 box filter：每个目标像素直接对源区域求均值。
-        // 两趟（先水平后垂直）要额外写读一张全尺寸中间图，实测反而慢 3 倍。
-        for dy in 0..chhu {
-            let y0 = self.row_bounds[dy].min(fhu - 1);
-            let y1 = self.row_bounds[dy + 1].max(y0 + 1).min(fhu);
-            let out_row = dy * cwu;
-            for dx in 0..cwu {
-                let x0 = self.col_bounds[dx].min(fwu - 1);
-                let x1 = self.col_bounds[dx + 1].max(x0 + 1).min(fwu);
-                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
-                // 内层是热点：用 unchecked 去掉每像素的边界检查。
-                // 索引范围由 y0/y1/x0/x1 保证在帧内，构造上不会越界。
-                unsafe {
-                    let src = self.rgb.as_ptr();
-                    for sy in y0..y1 {
-                        let base = sy * fwu;
-                        for sx in x0..x1 {
-                            let p = (base + sx) * 3;
-                            r += *src.add(p) as u32;
-                            g += *src.add(p + 1) as u32;
-                            b += *src.add(p + 2) as u32;
-                            n += 1;
-                        }
-                    }
-                }
-                // 除以 n 改成乘倒数：三个通道各做一次整数除法的话，
-                // 50 万个输出像素就是 150 万次 idiv，光这一步就占了大半时间。
-                let n = n.max(1);
-                let inv = 65536u32 / n;
-                let i = (out_row + dx) * 4;
-                self.present[i] = ((b * inv) >> 16) as u8;
-                self.present[i + 1] = ((g * inv) >> 16) as u8;
-                self.present[i + 2] = ((r * inv) >> 16) as u8;
-                self.present[i + 3] = 255;
-            }
-        }
-    }
     fn paint(&mut self) {
         if self.present.is_empty() || self.pw <= 0 || self.ph <= 0 {
             return;
@@ -905,7 +813,7 @@ pub fn selftest_embed() -> Result<String, String> {
             None,
         )
         .map_err(|e| format!("创建宿主窗口失败: {e}"))?;
-        ShowWindow(host, SW_SHOW);
+        let _ = ShowWindow(host, SW_SHOW);
 
         let player = Player::open_with_parent("remodedesk selftest", Some(host.0 as isize))?;
         let child = player.hwnd_isize();
@@ -936,6 +844,6 @@ unsafe extern "system" fn def_wndproc(
     msg: u32,
     wp: windows::Win32::Foundation::WPARAM,
     lp: windows::Win32::Foundation::LPARAM,
-) -> windows::Win32::Foundation::LRESULT {
+) -> windows::Win32::Foundation::LRESULT { unsafe {
     windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wp, lp)
-}
+}}

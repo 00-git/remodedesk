@@ -21,7 +21,7 @@ pub fn client_handshake(
     // 重发 HELLO 直到拿到 REPLY：UDP 会丢包，对端也可能刚起来
     while Instant::now() < deadline {
         tx.send_raw(&hello).map_err(|e| format!("发送 HELLO 失败: {e}"))?;
-        let mut got_reply = false;
+        let got_reply = false;
         let round = Instant::now() + Duration::from_millis(1200);
         while Instant::now() < round {
             let Some(reply) = tx.recv_raw(200) else {
@@ -31,7 +31,6 @@ pub fn client_handshake(
             let Ok(auth) = ch.on_reply(&reply) else {
                 continue;
             };
-            got_reply = true;
             tx.send_raw(&auth).map_err(|e| format!("发送 AUTH 失败: {e}"))?;
             let wait = Instant::now() + Duration::from_secs(3);
             while Instant::now() < wait {
