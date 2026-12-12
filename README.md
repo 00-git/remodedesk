@@ -150,6 +150,13 @@ B: rd send 223.y.y.y:PORT
 
 打洞结果取决于 NAT 类型。对称型 NAT 无法建立直连，程序将明确报错并终止，不会降级为中转。
 
+**经由自建信令跨网。** 想要「在任何网络下只用九位识别码就连上」，需要一个会合点。
+本程序不运营任何服务器，但提供一个单文件信令服务，谁想用谁自己跑：只登记
+「识别码哈希 → 端点」，不中转画面、输入或文件，看不到九位码本身。
+设置 `RD_SIGNALING_URLS`（多个地址用逗号分隔，按顺序降级）后，被控端用
+`rd announce <地址:端口>` 登记，控制端 `rd connect <九位码>` 即可解析；不设这个环境变量
+则完全不走信令。部署方式见 [deploy/signaling/README.md](deploy/signaling/README.md)。
+
 **经由既有虚拟网络。** 若两端已通过 Tailscale、ZeroTier 或 WireGuard 组成虚拟网络，按局域网方式连接即可，
 程序不感知底层网络形态。
 
@@ -168,6 +175,9 @@ B: rd send 223.y.y.y:PORT
 | `rd trust` | 查看与管理已授权设备 |
 | `rd punch <端口> [对端地址]` | NAT 打洞 |
 | `rd netdiag [--json]` | 网络诊断：公网映射 / NAT 类型 / CGNAT / IPv6 |
+| `rd signaling` | 自建信令自检：列出配置的地址并逐个探活 |
+| `rd announce <地址:端口>` | 把「识别码 → 地址」登记到信令或 MQTT |
+| `rd resolve <识别码>` | 从信令或 MQTT 查一次地址 |
 | `rd crypto` | 握手与加密自检 |
 | `rd audio-test` | 系统声音采集测试 |
 | `rd uitest` | 视频子窗口嵌入自检 |

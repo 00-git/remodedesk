@@ -1,0 +1,27 @@
+[Unit]
+Description=remodedesk 信令服务（只做「码哈希 → 端点」登记与查询，不中转数据）
+Documentation=https://github.com/00-git/remodedesk/tree/main/deploy/signaling
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 二进制放到 /usr/local/bin/rd-signaling；用户与目录按需调整
+DynamicUser=yes
+StateDirectory=rd-signaling
+ExecStart=/usr/local/bin/rd-signaling --port 9000 --ttl-max 3600 --persist /var/lib/rd-signaling/records.jsonl
+# 需要访问令牌时改用下面这行（把令牌换成自己的随机串）
+# ExecStart=/usr/local/bin/rd-signaling --port 9000 --token 换成随机串 --persist /var/lib/rd-signaling/records.jsonl
+Restart=always
+RestartSec=3
+
+# 只需要监听套接字，文件系统只给自己状态目录
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

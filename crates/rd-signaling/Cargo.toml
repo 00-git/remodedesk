@@ -1,0 +1,15 @@
+[package]
+name = "rd-signaling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rd-signaling"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = "0.10"
+hmac = "0.12"
+serde_json = "1"

@@ -53,6 +53,8 @@ impl std::error::Error for ResolveError {}
 pub enum Source {
     /// mDNS 服务发现
     Mdns,
+    /// 自托管信令（#17）
+    Signaling,
     /// MQTT 公告
     Mqtt,
     /// 局域网广播
@@ -65,6 +67,7 @@ impl Source {
     pub fn label(&self) -> &'static str {
         match self {
             Source::Mdns => "mDNS",
+            Source::Signaling => "自建信令",
             Source::Mqtt => "MQTT 公告",
             Source::Lan => "局域网广播",
             Source::Remembered => "记忆地址",
@@ -117,6 +120,19 @@ pub fn resolve_verbose(
             addrs: vec![SocketAddr::new(from.ip(), ans.port)],
             source: Source::Lan,
         });
+    }
+
+    // 第③级：自托管信令（#17，只在配置了地址时使用）
+    if crate::signaling::enabled() {
+        let budget = timeout.min(Duration::from_millis(1500));
+        if let Ok(text) = crate::signaling::lookup(&code.digits(), budget) {
+            if let Ok(addr) = text.trim().parse::<SocketAddr>() {
+                return Ok(Resolved {
+                    addrs: vec![addr],
+                    source: Source::Signaling,
+                });
+            }
+        }
     }
 
     // 第③级：MQTT 公告（只在配置了 broker 时使用）

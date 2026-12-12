@@ -1,0 +1,10 @@
+name = "remodedesk-signaling"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+# 先执行 wrangler kv namespace create RD_KV，把返回的 id 填到下面
+[[kv_namespaces]]
+binding = "RD_KV"
+id = "把 wrangler 返回的 id 填在这里"
+
+# 可选：只给自己的设备用时，用 wrangler secret put RD_TOKEN 设一个令牌

@@ -277,10 +277,28 @@ fn main() -> std::process::ExitCode {
                 eprintln!("识别码必须是九位");
                 return std::process::ExitCode::from(1);
             }
+            match rd_net::signaling::enabled() {
+                true => {
+                    if let Ok(addr) =
+                        rd_net::signaling::lookup(&digits, std::time::Duration::from_millis(1500))
+                    {
+                        println!("{addr}");
+                        return std::process::ExitCode::SUCCESS;
+                    }
+                }
+                false => {}
+            }
             match rd_net::mqtt::resolve(&digits, std::time::Duration::from_secs(8)) {
                 Ok(addr) => println!("{addr}"),
                 Err(e) => {
-                    eprintln!("解析失败: {e}");
+                    if rd_net::signaling::enabled() {
+                        eprintln!("解析失败：信令里没有这条公告，MQTT 也失败（{e}）");
+                    } else {
+                        eprintln!(
+                            "解析失败: {e}（信令未配置：设置 {} 可自建）",
+                            rd_net::signaling::URLS_ENV
+                        );
+                    }
                     return std::process::ExitCode::from(1);
                 }
             }
@@ -299,21 +317,68 @@ fn main() -> std::process::ExitCode {
             match identity_store::load_or_create() {
                 Ok(id) => {
                     let code = id.device_id_digits();
-                    match rd_net::mqtt::announce(&code, &addr) {
-                        Ok(()) => println!(
-                            "已公告：{code} → {addr}（broker {}）",
-                            rd_net::mqtt::broker()
-                        ),
-                        Err(e) => {
-                            eprintln!("公告失败: {e}");
-                            return std::process::ExitCode::from(1);
+                    let mut any = false;
+                    if rd_net::signaling::enabled() {
+                        match rd_net::signaling::announce(&code, &addr) {
+                            Ok(url) => {
+                                println!("已公告到信令：{code} → {addr}（{url}）");
+                                any = true;
+                            }
+                            Err(e) => eprintln!("信令公告失败: {e}"),
                         }
+                    }
+                    if std::env::var(rd_net::mqtt::BROKER_ENV).is_ok() {
+                        match rd_net::mqtt::announce(&code, &addr) {
+                            Ok(()) => {
+                                println!(
+                                    "已公告到 MQTT：{code} → {addr}（broker {}）",
+                                    rd_net::mqtt::broker()
+                                );
+                                any = true;
+                            }
+                            Err(e) => eprintln!("MQTT 公告失败: {e}"),
+                        }
+                    }
+                    if !any {
+                        eprintln!(
+                            "没有可用的公告通道：设置 {} 指向你的信令服务，\
+                             或设置 {} 用 MQTT",
+                            rd_net::signaling::URLS_ENV,
+                            rd_net::mqtt::BROKER_ENV
+                        );
+                        return std::process::ExitCode::from(1);
                     }
                 }
                 Err(e) => {
                     eprintln!("读取身份失败: {e}");
                     return std::process::ExitCode::from(1);
                 }
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        "signaling" => {
+            // 自托管信令自检（#17）：列出配置的地址并逐个探活
+            let urls = rd_net::signaling::urls();
+            if urls.is_empty() {
+                println!(
+                    "未配置信令服务。设置 {} 后生效，例如：\n  \
+                     RD_SIGNALING_URLS=https://sig.example.com,http://127.0.0.1:9000",
+                    rd_net::signaling::URLS_ENV
+                );
+                return std::process::ExitCode::SUCCESS;
+            }
+            let mut bad = 0;
+            for url in &urls {
+                match rd_net::signaling::health(url, std::time::Duration::from_millis(1500)) {
+                    Ok((records, _)) => println!("✓ {url}　在线，{records} 条记录"),
+                    Err(e) => {
+                        bad += 1;
+                        println!("✗ {url}　{e}");
+                    }
+                }
+            }
+            if bad > 0 {
+                return std::process::ExitCode::from(1);
             }
             std::process::ExitCode::SUCCESS
         }

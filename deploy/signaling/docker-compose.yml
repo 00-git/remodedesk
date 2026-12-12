@@ -1,0 +1,25 @@
+services:
+  signaling:
+    image: rd/signaling:latest
+    # 从仓库根目录构建：docker compose -f deploy/signaling/docker-compose.yml up -d --build
+    build:
+      context: ../..
+      dockerfile: deploy/signaling/Dockerfile
+    ports:
+      - "9000:9000"
+    command:
+      - "--port"
+      - "9000"
+      - "--ttl-max"
+      - "3600"
+      # 公网部署务必设上：RD_SIGNALING_TOKEN=你的随机串 docker compose up -d
+      - "--token"
+      - "${RD_SIGNALING_TOKEN:-}"
+      - "--persist"
+      - "/data/records.jsonl"
+    volumes:
+      - signaling-data:/data
+    restart: unless-stopped
+
+volumes:
+  signaling-data:
