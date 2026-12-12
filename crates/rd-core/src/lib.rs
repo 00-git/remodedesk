@@ -195,7 +195,7 @@ pub mod input {
     //! 观看端 → 被控端的输入事件。12 字节定长，走控制通道。
 
     pub const MAGIC: [u8; 4] = *b"RDI1";
-    pub const LEN: usize = 12;
+    pub const LEN: usize = 20;
 
     pub const MOUSE_LEFT: u8 = 0;
     pub const MOUSE_RIGHT: u8 = 1;
@@ -205,6 +205,16 @@ pub mod input {
     pub enum InputEvent {
         /// 归一化到 0..=65535（和 SendInput 的绝对坐标一致）
         MouseMoveAbs { x: u16, y: u16 },
+        /// 游戏手柄（#5）：XInput 状态直传，被控端用 ViGEmBus 注入
+        Gamepad {
+            buttons: u16,
+            lt: u8,
+            rt: u8,
+            lx: i16,
+            ly: i16,
+            rx: i16,
+            ry: i16,
+        },
         MouseButton { button: u8, down: bool },
         Wheel { delta: i16 },
         Key { vk: u16, down: bool },
@@ -234,6 +244,24 @@ pub mod input {
                     b[5..7].copy_from_slice(&vk.to_be_bytes());
                     b[7] = down as u8;
                 }
+                Self::Gamepad {
+                    buttons,
+                    lt,
+                    rt,
+                    lx,
+                    ly,
+                    rx,
+                    ry,
+                } => {
+                    b[4] = 5;
+                    b[5..7].copy_from_slice(&buttons.to_be_bytes());
+                    b[7] = lt;
+                    b[8] = rt;
+                    b[9..11].copy_from_slice(&lx.to_be_bytes());
+                    b[11..13].copy_from_slice(&ly.to_be_bytes());
+                    b[13..15].copy_from_slice(&rx.to_be_bytes());
+                    b[15..17].copy_from_slice(&ry.to_be_bytes());
+                }
             }
             b
         }
@@ -258,6 +286,15 @@ pub mod input {
                     vk: u16::from_be_bytes([b[5], b[6]]),
                     down: b[7] != 0,
                 },
+                5 => Self::Gamepad {
+                    buttons: u16::from_be_bytes([b[5], b[6]]),
+                    lt: b[7],
+                    rt: b[8],
+                    lx: i16::from_be_bytes([b[9], b[10]]),
+                    ly: i16::from_be_bytes([b[11], b[12]]),
+                    rx: i16::from_be_bytes([b[13], b[14]]),
+                    ry: i16::from_be_bytes([b[15], b[16]]),
+                },
                 _ => return None,
             })
         }
@@ -274,6 +311,15 @@ pub mod input {
                 InputEvent::MouseButton { button: MOUSE_LEFT, down: true },
                 InputEvent::Wheel { delta: -120 },
                 InputEvent::Key { vk: 0x41, down: false },
+                InputEvent::Gamepad {
+                    buttons: 0x1000,
+                    lt: 10,
+                    rt: 20,
+                    lx: -3000,
+                    ly: 4000,
+                    rx: 0,
+                    ry: 32767,
+                },
             ];
             for c in cases {
                 assert_eq!(InputEvent::decode(&c.encode()), Some(c));

@@ -399,6 +399,18 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "gamepad" => {
+            // 手柄自检（#5）：读 XInput + 尝试建立虚拟手柄
+            match rd_win::gamepad::poll() {
+                Some(p) => println!("本机手柄：buttons=0x{:04x} LT={} RT={} L=({},{}) R=({},{})", p.buttons, p.lt, p.rt, p.lx, p.ly, p.rx, p.ry),
+                None => println!("没有检测到 XInput 手柄（或 xinput1_4.dll 不可用）"),
+            }
+            match rd_win::gamepad::ensure_vigem() {
+                Ok(()) => println!("虚拟手柄：已建立（ViGEmBus）"),
+                Err(e) => println!("虚拟手柄：不可用 —— {e}"),
+            }
+            std::process::ExitCode::SUCCESS
+        }
         "group" => {
             use rd_core::group::GroupKey;
             let sub = std::env::args().nth(2).unwrap_or_else(|| "show".into());

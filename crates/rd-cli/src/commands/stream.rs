@@ -603,6 +603,10 @@ pub fn play(port: u16, connect_hint: Option<std::net::SocketAddr>) -> Result<(),
         for ev in player.drain_input() {
             let _ = rx.send_input(&ev);
         }
+        // 手柄状态有变化才发（#5）
+        if let Some(pad) = rd_win::gamepad::poll_changed() {
+            let _ = rx.send_input(&pad.to_event());
+        }
         if !synced && last_req.elapsed().as_millis() > 100 {
             let _ = rx.request_keyframe();
             last_req = std::time::Instant::now();
