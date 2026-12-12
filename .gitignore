@@ -31,11 +31,3 @@ GEMINI.md
 .aider*
 .github/copilot-instructions.md
 .github/instructions/
-
-# ---- 文档与协作模板：不进版本库 ----
-README.md
-NOTICE.md
-CODE_SIGNING_POLICY.md
-third-party/README.md
-.github/ISSUE_TEMPLATE/
-.github/PULL_REQUEST_TEMPLATE.md
