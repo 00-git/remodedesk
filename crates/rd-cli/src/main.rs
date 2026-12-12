@@ -266,6 +266,57 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "resolve" => {
+            // 从 MQTT 拉一次公告（#15 的解析侧，调试与自动化都可用）
+            let Some(code) = std::env::args().nth(2) else {
+                eprintln!("用法: rd resolve <九位识别码>");
+                return std::process::ExitCode::from(1);
+            };
+            let digits: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() != 9 {
+                eprintln!("识别码必须是九位");
+                return std::process::ExitCode::from(1);
+            }
+            match rd_net::mqtt::resolve(&digits, std::time::Duration::from_secs(8)) {
+                Ok(addr) => println!("{addr}"),
+                Err(e) => {
+                    eprintln!("解析失败: {e}");
+                    return std::process::ExitCode::from(1);
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        "announce" => {
+            // 把「码 → 地址」发布到 MQTT retained 主题（#15）
+            let Some(addr) = std::env::args().nth(2) else {
+                eprintln!("用法: rd announce <地址:端口>（broker 用 RD_MQTT_BROKER 或默认公共 broker）");
+                return std::process::ExitCode::from(1);
+            };
+            if addr.parse::<std::net::SocketAddr>().is_err() {
+                eprintln!("地址不合法：{addr}");
+                return std::process::ExitCode::from(1);
+            }
+            match identity_store::load_or_create() {
+                Ok(id) => {
+                    let code = id.device_id_digits();
+                    match rd_net::mqtt::announce(&code, &addr) {
+                        Ok(()) => println!(
+                            "已公告：{code} → {addr}（broker {}）",
+                            rd_net::mqtt::broker()
+                        ),
+                        Err(e) => {
+                            eprintln!("公告失败: {e}");
+                            return std::process::ExitCode::from(1);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("读取身份失败: {e}");
+                    return std::process::ExitCode::from(1);
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
         "usb" => {
             // 可携带身份（#13）：导出/导入加密后的身份种子
             let sub = std::env::args().nth(2).unwrap_or_else(|| "status".into());

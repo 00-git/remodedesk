@@ -20,6 +20,7 @@ pub mod netdiag;
 pub mod lan;
 pub mod mdns;
 pub mod groupsync;
+pub mod mqtt;
 pub mod candidate;
 pub mod rendezvous;
 
