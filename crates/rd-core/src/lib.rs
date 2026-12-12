@@ -1,10 +1,4 @@
 //! remodedesk 核心：平台无关的串流管线抽象。
-//!
-//! 三条铁律（来自 docs/01-difficulty-analysis.md）：
-//! 1. 帧只以 GPU 句柄形式流动，**禁止退化成 `Vec<u8>`**；
-//! 2. 任何环节队列深度上限为 1，满了丢旧帧（latest-frame-wins）；
-//! 3. 每个交接点都必须打时间戳，否则没法调延迟。
-
 pub const CRATE_NAME: &str = "rd-core";
 
 pub mod identity;
@@ -365,7 +359,7 @@ pub mod proto {
     }
 }
 
-/// 授权配置（新版，取代 `trusted.txt`）
+/// 授权配置路径
 pub fn access_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("APPDATA")
         .map(std::path::PathBuf::from)
@@ -373,7 +367,7 @@ pub fn access_path() -> Option<std::path::PathBuf> {
     Some(base.join("remodedesk").join("access.json"))
 }
 
-/// 已授权设备列表文件路径（旧格式，仅用于迁移）
+/// 已授权设备列表文件路径
 pub fn trust_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("APPDATA")
         .map(std::path::PathBuf::from)

@@ -1,16 +1,4 @@
-//! 授权配置（issue #31 / #36）。
-//!
-//! 存放位置：`%APPDATA%\remodedesk\access.json`，纯文本 JSON，用户可直接查看与编辑。
-//!
-//! 设计取舍：
-//!
-//! - **不做 MAC/签名**：这个文件就是信任根，安全性由目录 ACL 与操作系统账户保证。
-//!   加签名会让"纯文本可直接编辑"失效（见 #31 的讨论）。
-//! - 但保留 `paired_digest`（无密钥的摘要）：配对表被外部改动时能**看见**，
-//!   只是不阻断，避免"手改后静默生效"。
-//! - 写入用临时文件 + rename，掉电不会留下半截 JSON。
-//! - 解析失败一律返回"全拒绝"配置，绝不 panic、也不把坏文件覆盖掉。
-
+//! 授权配置
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -259,7 +247,6 @@ impl AccessConfig {
     pub fn remove_by_id(&mut self, digits: &str) -> bool {
         let want: String = digits.chars().filter(|c| c.is_ascii_digit()).collect();
         let before = self.paired.len();
-        // 老文件里的 id 可能带分组空格，比较前统一去掉
         self.paired.retain(|d| {
             d.id.chars().filter(|c| c.is_ascii_digit()).collect::<String>() != want
         });

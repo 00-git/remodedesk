@@ -1,12 +1,4 @@
-//! 九位识别码：8 位有效数字 + 1 位 Luhn 校验位。
-//!
-//! 识别码由公钥派生（见 `identity::format_id`），用户之间靠口头或复制传递，
-//! 打错一位很常见。校验位让这类手误在输入阶段就被拦下，而不是等连接超时
-//! 之后再猜"是不是对方没开机"。
-//!
-//! 校验位只拦手误，**不是安全边界**：码只有约 27 位熵，可被枚举，
-//! 认证仍然靠配对码 / 已授权设备公钥 / 临时验证码（见 issue #31）。
-
+//! 识别码
 use sha2::{Digest, Sha256};
 
 /// 有效数字位数（不含校验位）
@@ -34,11 +26,11 @@ pub enum CodeError {
 impl std::fmt::Display for CodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CodeError::Empty => write!(f, "请输入九位识别码"),
-            CodeError::TooShort(n) => write!(f, "识别码是九位，你只输入了 {n} 位"),
-            CodeError::TooLong(n) => write!(f, "识别码是九位，你输入了 {n} 位"),
-            CodeError::NotDigit(c) => write!(f, "识别码里不能有「{c}」"),
-            CodeError::CheckDigit => write!(f, "识别码最后一位不对，可能打错了"),
+            CodeError::Empty => write!(f, "请输入正确的识别码"),
+            CodeError::TooShort(n) => write!(f, "请输入正确的识别码"),
+            CodeError::TooLong(n) => write!(f, "请输入正确的识别码"),
+            CodeError::NotDigit(c) => write!(f, "请输入正确的识别码"),
+            CodeError::CheckDigit => write!(f, "请输入正确的识别码"),
         }
     }
 }
