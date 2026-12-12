@@ -287,7 +287,7 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
     Ok(())
 }
 
-pub fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
+pub fn play(port: u16, connect_hint: Option<std::net::SocketAddr>) -> Result<(), Box<dyn std::error::Error>> {
     let mut rx = rd_net::UdpReceiver::bind(port)?;
     rx.set_read_timeout_ms(5)?;
 
@@ -300,13 +300,16 @@ pub fn play(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         rd_win::player::Player::open("remodedesk — 远端桌面")?
     };
 
-    if std::env::args().any(|a| a == "--secure") {
+    // connect_hint 来自 `rd connect <识别码>`：地址是解析出来的，argv 里没有 --connect，
+    // 所以这里必须把它当成"已请求加密 + 主动连接"。
+    if connect_hint.is_some() || std::env::args().any(|a| a == "--secure") {
         let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
         let code = arg_after("--code").unwrap_or_else(secure::generate_code);
         // --connect <addr>：控制端主动连被控端（正常用法）
         // 不传则退回旧行为：自己监听，等被控端推过来
-        if let Some(peer) = arg_after("--connect").and_then(|s| s.parse::<std::net::SocketAddr>().ok())
-        {
+        let peer = connect_hint
+            .or_else(|| arg_after("--connect").and_then(|s| s.parse::<std::net::SocketAddr>().ok()));
+        if let Some(peer) = peer {
             println!("本机识别码    {}", id.device_id());
             println!("连接           {peer}");
             match secure::client_handshake_on_receiver(&mut rx, peer, &id, Some(code)) {

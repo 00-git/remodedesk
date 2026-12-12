@@ -160,6 +160,7 @@ B: rd send 223.y.y.y:PORT
 | `rd` | 打开主界面 |
 | `rd send <地址> --listen <端口>` | 采集并推流（被控端） |
 | `rd play <端口> --connect <地址>` | 接收并显示（控制端） |
+| `rd connect <识别码>` | 只输九位识别码连接上次连过的设备 |
 | `rd id` | 查看本机识别码与公钥指纹 |
 | `rd devices` | 查看连接过的设备 |
 | `rd trust` | 查看与管理已授权设备 |

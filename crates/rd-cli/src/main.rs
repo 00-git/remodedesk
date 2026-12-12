@@ -561,10 +561,50 @@ fn main() -> std::process::ExitCode {
                 .nth(2)
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(9000);
-            match play(port) {
+            match play(port, None) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("play failed: {e}");
+                    std::process::ExitCode::from(1)
+                }
+            }
+        }
+        "connect" => {
+            // 只输九位识别码：先校验，再从记忆地址解析出对端，然后走同一条接收路径
+            let Some(text) = std::env::args().nth(2) else {
+                eprintln!("用法: rd connect <九位识别码>");
+                return std::process::ExitCode::from(1);
+            };
+            let code = match rd_core::codec::Code::parse(&text) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("识别码无效: {e}");
+                    return std::process::ExitCode::from(1);
+                }
+            };
+            let devices = rd_core::devices::DeviceList::load();
+            let peer = match rd_net::rendezvous::resolve(
+                code,
+                &devices,
+                std::time::Duration::from_secs(2),
+            ) {
+                Ok(addrs) => match addrs.first().copied() {
+                    Some(a) => a,
+                    None => {
+                        eprintln!("解析不到可用地址");
+                        return std::process::ExitCode::from(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("{e}");
+                    return std::process::ExitCode::from(1);
+                }
+            };
+            println!("识别码解析   {code} → {peer}（来源：记忆地址）");
+            match play(0, Some(peer)) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("connect failed: {e}");
                     std::process::ExitCode::from(1)
                 }
             }
