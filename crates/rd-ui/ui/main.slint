@@ -1,4 +1,5 @@
 import { Button } from "std-widgets.slint";
+import { Switch } from "std-widgets.slint";
 
 // 主界面（#32）：照 UU 远程的结构来 —— 顶栏 + 左侧设备栏 + 右侧设备详情。
 //
@@ -19,7 +20,7 @@ export component AppWindow inherits Window {
     in-out property <string> code;
     in-out property <string> status;
     in-out property <bool> devices-expanded: true;
-    in-out property <bool> assist-expanded: false;
+    in-out property <bool> assist-expanded: true;
 
     // 窗口控制（自绘标题栏后没有系统按钮了）
     callback minimize();
@@ -32,6 +33,20 @@ export component AppWindow inherits Window {
     callback open-desktop(string);
     callback toolbar(string);
     callback quick-add();
+
+    // ---- 远程协助页 ----
+    in-out property <bool> assist-page: false;
+    in-out property <bool> allow-assist: false;
+    in property <string> temp-code;
+    in property <bool> fixed-mode: false;
+    in-out property <bool> code-visible: false;
+    in-out property <string> partner-id;
+    in-out property <string> partner-code;
+    callback toggle-assist(bool);
+    callback cycle-code-mode();
+    callback copy-share();
+    callback rotate-code();
+    callback connect-partner(string, string);
 
     title: "remodedesk";
     no-frame: true;
@@ -244,7 +259,7 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                                 padding-left: 32px;
                             }
-                            touch-start := TouchArea { clicked => { root.assist-start(); } }
+                            touch-start := TouchArea { clicked => { root.assist-page = true; root.assist-start(); } }
                         }
                         Text {
                             text: "临时密码";
@@ -422,4 +437,164 @@ export component AppWindow inherits Window {
             }
         }
     }
-}
+    // ---- 远程协助页（#33）----
+    if root.assist-page : Rectangle {
+        x: 160px;
+        y: 44px;
+        width: root.width - 160px;
+        height: root.height - 44px;
+        background: #ffffff;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+
+            Text {
+                text: "← 返回";
+                font-size: 13px;
+                color: root.text-sub;
+                height: 22px;
+                vertical-alignment: center;
+                TouchArea { clicked => { root.assist-page = false; } }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "本设备";
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: root.text-main;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: "允许他人远程协助";
+                    font-size: 13px;
+                    color: root.text-sub;
+                    vertical-alignment: center;
+                }
+                Switch {
+                    checked: root.allow-assist;
+                    toggled => { root.toggle-assist(self.checked); }
+                }
+            }
+
+            Text {
+                text: "本设备ID";
+                font-size: 12px;
+                color: root.text-sub;
+                height: 16px;
+            }
+            Text {
+                text: root.my-id;
+                font-size: 24px;
+                font-weight: 700;
+                color: root.text-main;
+                height: 34px;
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    text: root.fixed-mode ? "验证方式：使用固定验证码" : "验证方式：仅使用临时验证码";
+                    font-size: 13px;
+                    color: root.text-main;
+                    vertical-alignment: center;
+                    TouchArea { clicked => { root.cycle-code-mode(); } }
+                }
+                Text {
+                    text: "▾";
+                    font-size: 12px;
+                    color: root.text-sub;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: root.code-visible ? (root.temp-code == "" ? "（未生成）" : root.temp-code) : "••••••";
+                    font-size: 20px;
+                    font-weight: 600;
+                    color: root.text-main;
+                    vertical-alignment: center;
+                    TouchArea { clicked => { root.code-visible = !root.code-visible; } }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "🔗"; clicked => { root.copy-share(); } }
+                Button { text: "⟳"; clicked => { root.rotate-code(); } }
+                Button { text: "复制并分享"; clicked => { root.copy-share(); } }
+            }
+            Text {
+                text: "每次远控结束后自动刷新";
+                font-size: 12px;
+                color: root.text-sub;
+                height: 16px;
+            }
+
+            Rectangle { height: 1px; background: root.line; }
+
+            Text {
+                text: "远控伙伴设备";
+                font-size: 15px;
+                font-weight: 600;
+                color: root.text-main;
+                height: 24px;
+                vertical-alignment: center;
+            }
+            Text {
+                text: "通过其他设备的【设备ID】及【设备验证码】启动远程控制";
+                font-size: 12px;
+                color: root.text-sub;
+                height: 16px;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle {
+                    width: 150px;
+                    height: 34px;
+                    border-radius: 8px;
+                    background: #f7f9fc;
+                    border-width: 1px;
+                    border-color: #dbe3ee;
+                    TextInput {
+                        text <=> root.partner-id;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+                Rectangle {
+                    width: 110px;
+                    height: 34px;
+                    border-radius: 8px;
+                    background: #f7f9fc;
+                    border-width: 1px;
+                    border-color: #dbe3ee;
+                    TextInput {
+                        text <=> root.partner-code;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+                Button {
+                    text: "连接";
+                    clicked => { root.connect-partner(root.partner-id, root.partner-code); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            Rectangle { vertical-stretch: 1; }
+
+            Text {
+                text: root.status;
+                font-size: 12px;
+                color: root.text-sub;
+                height: 18px;
+                vertical-alignment: center;
+            }
+        }
+    }}

@@ -46,6 +46,19 @@ fn main() -> std::process::ExitCode {
             .collect();
         let exe = std::env::current_exe().unwrap_or_else(|_| "rd".into());
         let exe2 = exe.clone();
+        let exe3 = exe.clone();
+        // 远程协助页要读 access.json 的开关与临时码（#33）
+        let mut access_cfg = rd_core::access::AccessConfig::load();
+        if access_cfg.allow_assist && access_cfg.temp_code.is_none() {
+            if access_cfg.rotate_temp().is_ok() {
+                let _ = access_cfg.save();
+            }
+        }
+        let assist = rd_ui::AssistState {
+            allow_assist: access_cfg.allow_assist,
+            temp_code: access_cfg.temp_code.clone().unwrap_or_default(),
+            fixed_mode: matches!(access_cfg.code_mode, rd_core::access::CodeMode::Fixed),
+        };
         let cb = rd_ui::UiCallbacks {
             on_connect_device: Box::new(move |addr: String, code: String| {
                 let mut args = vec![
@@ -106,8 +119,51 @@ fn main() -> std::process::ExitCode {
                 }
             }),
             on_toolbar: Box::new(|_label: String| {}),
+            on_toggle_assist: Box::new(|on: bool| {
+                let mut cfg = rd_core::access::AccessConfig::load();
+                cfg.allow_assist = on;
+                if on && cfg.temp_code.is_none() && cfg.rotate_temp().is_err() {
+                    eprintln!("生成临时验证码失败");
+                }
+                if let Err(e) = cfg.save() {
+                    eprintln!("保存协助开关失败: {e}");
+                }
+            }),
+            on_cycle_code_mode: Box::new(|| {
+                let mut cfg = rd_core::access::AccessConfig::load();
+                cfg.code_mode = match cfg.code_mode {
+                    rd_core::access::CodeMode::Temp => rd_core::access::CodeMode::Fixed,
+                    rd_core::access::CodeMode::Fixed => rd_core::access::CodeMode::Temp,
+                };
+                let _ = cfg.save();
+                matches!(cfg.code_mode, rd_core::access::CodeMode::Fixed)
+            }),
+            on_copy_share: Box::new(|text: String| rd_win::clipboard::set_text(&text)),
+            on_rotate_code: Box::new(|| {
+                let mut cfg = rd_core::access::AccessConfig::load();
+                let code = cfg.rotate_temp().unwrap_or_default();
+                let _ = cfg.save();
+                code
+            }),
+            on_connect_partner: Box::new(move |id: String, code: String| {
+                let mut args = vec![
+                    "connect".to_string(),
+                    id,
+                    "--secure".to_string(),
+                    "--audio".to_string(),
+                ];
+                if !code.trim().is_empty() {
+                    args.push("--code".to_string());
+                    args.push(code);
+                }
+                if let Some(hwnd) = rd_win::gui::find_own_window() {
+                    args.push("--parent".to_string());
+                    args.push(hwnd.to_string());
+                }
+                let _ = std::process::Command::new(&exe3).args(&args).spawn();
+            }),
         };
-        return match rd_ui::run(id, devices, cb) {
+        return match rd_ui::run(id, devices, assist, cb) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("界面启动失败: {e}");

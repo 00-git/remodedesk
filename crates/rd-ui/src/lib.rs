@@ -36,10 +36,28 @@ pub struct UiCallbacks {
     pub on_drag: Box<dyn Fn()>,
     /// 工具条按钮（名字原样回调，界面不懂业务）
     pub on_toolbar: Box<dyn Fn(String)>,
+    /// 远程协助页（#33）：开关、切换验证方式、复制、换码、连伙伴
+    pub on_toggle_assist: Box<dyn Fn(bool)>,
+    pub on_cycle_code_mode: Box<dyn Fn() -> bool>,
+    pub on_copy_share: Box<dyn Fn(String) -> bool>,
+    pub on_rotate_code: Box<dyn Fn() -> String>,
+    pub on_connect_partner: Box<dyn Fn(String, String)>,
+}
+
+/// 远程协助页的初始状态
+pub struct AssistState {
+    pub allow_assist: bool,
+    pub temp_code: String,
+    pub fixed_mode: bool,
 }
 
 /// 打开主窗口并跑事件循环。
-pub fn run(my_id: String, devices: Vec<DeviceItem>, cb: UiCallbacks) -> Result<(), String> {
+pub fn run(
+    my_id: String,
+    devices: Vec<DeviceItem>,
+    assist: AssistState,
+    cb: UiCallbacks,
+) -> Result<(), String> {
     // 回调要活到事件循环结束，先把它们从结构体里取出来（不能借用参数）
     let UiCallbacks {
         on_connect_device,
@@ -49,6 +67,11 @@ pub fn run(my_id: String, devices: Vec<DeviceItem>, cb: UiCallbacks) -> Result<(
         on_close,
         on_drag,
         on_toolbar,
+        on_toggle_assist,
+        on_cycle_code_mode,
+        on_copy_share,
+        on_rotate_code,
+        on_connect_partner,
     } = cb;
 
     let app = AppWindow::new().map_err(|e| format!("创建窗口失败: {e}"))?;
@@ -60,6 +83,11 @@ pub fn run(my_id: String, devices: Vec<DeviceItem>, cb: UiCallbacks) -> Result<(
     app.set_devices(model);
     app.set_selected(if empty { -1 } else { 0 });
     app.set_status("就绪".into());
+    app.set_allow_assist(assist.allow_assist);
+    app.set_temp_code(assist.temp_code.clone().into());
+    app.set_fixed_mode(assist.fixed_mode);
+    app.set_partner_id("".into());
+    app.set_partner_code("".into());
 
     {
         let app_weak = app.as_weak();
@@ -129,6 +157,92 @@ pub fn run(my_id: String, devices: Vec<DeviceItem>, cb: UiCallbacks) -> Result<(
     app.on_maximize(move || (on_maximize)());
     app.on_close(move || (on_close)());
     app.on_drag_requested(move || (on_drag)());
+
+    // ---- 远程协助页（#33）----
+    {
+        let app_weak = app.as_weak();
+        app.on_toggle_assist(move |on| {
+            (on_toggle_assist)(on);
+            if let Some(a) = app_weak.upgrade() {
+                a.set_status(if on { "已允许他人协助" } else { "已关闭协助" }.into());
+            }
+        });
+    }
+    {
+        let app_weak = app.as_weak();
+        app.on_cycle_code_mode(move || {
+            let fixed = (on_cycle_code_mode)();
+            if let Some(a) = app_weak.upgrade() {
+                a.set_fixed_mode(fixed);
+                a.set_status(
+                    if fixed {
+                        "验证方式：固定验证码"
+                    } else {
+                        "验证方式：仅临时验证码"
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
+    {
+        let app_weak = app.as_weak();
+        app.on_rotate_code(move || {
+            let code = (on_rotate_code)();
+            if let Some(a) = app_weak.upgrade() {
+                a.set_temp_code(code.clone().into());
+                a.set_code_visible(true);
+                a.set_status("验证码已刷新".into());
+            }
+        });
+    }
+    {
+        let app_weak = app.as_weak();
+        let my_id_for_copy = app.get_my_id().to_string();
+        app.on_copy_share(move || {
+            let visible = app_weak
+                .upgrade()
+                .map(|a| a.get_code_visible())
+                .unwrap_or(false);
+            let code = app_weak
+                .upgrade()
+                .map(|a| a.get_temp_code().to_string())
+                .unwrap_or_default();
+            // 打码状态下不把真码写进剪贴板（用户没展开就不算同意分享）
+            let text = if visible && !code.is_empty() {
+                format!("识别码: {my_id_for_copy}  验证码: {code}")
+            } else {
+                format!("识别码: {my_id_for_copy}")
+            };
+            let ok = (on_copy_share)(text);
+            if let Some(a) = app_weak.upgrade() {
+                a.set_status(
+                    if ok {
+                        "已复制到剪贴板"
+                    } else {
+                        "复制失败（剪贴板被别的程序占用，再点一次）"
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
+    {
+        let app_weak = app.as_weak();
+        app.on_connect_partner(move |id, code| {
+            let digits: String = id.to_string().chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() != 9 {
+                if let Some(a) = app_weak.upgrade() {
+                    a.set_status("设备ID 必须是九位数字".into());
+                }
+                return;
+            }
+            if let Some(a) = app_weak.upgrade() {
+                a.set_status(format!("正在连接 {digits} …").into());
+            }
+            (on_connect_partner)(digits, code.to_string());
+        });
+    }
 
     app.run().map_err(|e| format!("事件循环失败: {e}"))
 }

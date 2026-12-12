@@ -33,6 +33,7 @@ pub mod eventlog;
 #[cfg(windows)]
 pub mod dpapi;
 pub mod gamepad;
+pub mod clipboard;
 
 use rd_core::caps::Capabilities;
 use rd_core::frame::Frame;
