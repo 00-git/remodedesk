@@ -34,6 +34,7 @@ pub mod eventlog;
 pub mod dpapi;
 pub mod gamepad;
 pub mod clipboard;
+pub mod system_settings;
 
 use rd_core::caps::Capabilities;
 use rd_core::frame::Frame;

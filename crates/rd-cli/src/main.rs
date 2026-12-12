@@ -59,6 +59,22 @@ fn main() -> std::process::ExitCode {
             temp_code: access_cfg.temp_code.clone().unwrap_or_default(),
             fixed_mode: matches!(access_cfg.code_mode, rd_core::access::CodeMode::Fixed),
         };
+        let ui_settings = rd_core::settings::Settings::load();
+        let settings_state = rd_ui::SettingsState {
+            autostart: ui_settings.autostart,
+            prevent_sleep: ui_settings.prevent_sleep,
+            keep_awake_while_controlled: ui_settings.keep_awake_while_controlled,
+            minimize_to_tray: ui_settings.minimize_to_tray,
+            send_system_keys: ui_settings.send_system_keys,
+            punch_enabled: ui_settings.punch_enabled,
+            listen_port: ui_settings.listen_port,
+            allow_control: access_cfg.allow_control,
+            allow_assist: access_cfg.allow_assist,
+        };
+        // 启动时把「防止休眠」按上次的设置生效
+        if ui_settings.prevent_sleep {
+            let _ = rd_win::system_settings::prevent_sleep(true);
+        }
         let cb = rd_ui::UiCallbacks {
             on_connect_device: Box::new(move |addr: String, code: String| {
                 let mut args = vec![
@@ -119,6 +135,64 @@ fn main() -> std::process::ExitCode {
                 }
             }),
             on_toolbar: Box::new(|_label: String| {}),
+            on_setting_toggled: Box::new(|key: String, on: bool| -> bool {
+                match key.as_str() {
+                    // 安全页的两个开关是授权配置，改 access.json
+                    "allow_control" | "allow_assist" => {
+                        let mut cfg = rd_core::access::AccessConfig::load();
+                        if key == "allow_control" {
+                            cfg.allow_control = on;
+                        } else {
+                            cfg.allow_assist = on;
+                            if on && cfg.temp_code.is_none() && cfg.rotate_temp().is_err() {
+                                eprintln!("生成临时验证码失败");
+                                return false;
+                            }
+                        }
+                        if let Err(e) = cfg.save() {
+                            eprintln!("保存授权配置失败: {e}");
+                            return false;
+                        }
+                        true
+                    }
+                    _ => {
+                        // 先做系统层面的动作，成功了才落盘（避免界面显示"已开启"但注册表没写进去）
+                        if key == "autostart" {
+                            if let Err(e) = rd_win::system_settings::set_autostart(on) {
+                                eprintln!("设置开机自启失败: {e}");
+                                return false;
+                            }
+                        }
+                        if key == "prevent_sleep" {
+                            if let Err(e) = rd_win::system_settings::prevent_sleep(on) {
+                                eprintln!("设置休眠状态失败: {e}");
+                                return false;
+                            }
+                        }
+                        let mut s = rd_core::settings::Settings::load();
+                        if !s.set_flag(&key, on) {
+                            eprintln!("未知设置项: {key}");
+                            return false;
+                        }
+                        if let Err(e) = s.save() {
+                            eprintln!("保存设置失败: {e}");
+                            return false;
+                        }
+                        true
+                    }
+                }
+            }),
+            on_listen_port_saved: Box::new(|port: String| {
+                if let Ok(p) = port.parse::<u16>() {
+                    if p >= 1024 {
+                        let mut s = rd_core::settings::Settings::load();
+                        s.listen_port = p;
+                        if let Err(e) = s.save() {
+                            eprintln!("保存监听端口失败: {e}");
+                        }
+                    }
+                }
+            }),
             on_toggle_assist: Box::new(|on: bool| {
                 let mut cfg = rd_core::access::AccessConfig::load();
                 cfg.allow_assist = on;
@@ -163,7 +237,7 @@ fn main() -> std::process::ExitCode {
                 let _ = std::process::Command::new(&exe3).args(&args).spawn();
             }),
         };
-        return match rd_ui::run(id, devices, assist, cb) {
+        return match rd_ui::run(id, devices, assist, settings_state, cb) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("界面启动失败: {e}");
@@ -544,6 +618,20 @@ fn main() -> std::process::ExitCode {
                 }
             }
             std::process::ExitCode::SUCCESS
+        }
+        "autostart" => {
+            // 开机自启开关（#34）：写/删 HKCU 的 Run 项，界面里也有同一个开关
+            let on = std::env::args().nth(2).map(|s| s == "on").unwrap_or(false);
+            match rd_win::system_settings::set_autostart(on) {
+                Ok(()) => {
+                    println!("开机自启已{}", if on { "开启" } else { "关闭" });
+                    std::process::ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("设置失败: {e}");
+                    std::process::ExitCode::from(1)
+                }
+            }
         }
         "dht" => {
             // 公共 DHT 自检（#11）：看路由节点能不能连上

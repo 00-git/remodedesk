@@ -12,6 +12,7 @@ pub mod trust;
 pub mod handshake;
 pub mod devices;
 pub mod jitter;
+pub mod settings;
 
 pub mod frame {
     /// GPU 帧句柄——跨平台抽象的唯一合法形态。
@@ -417,6 +418,13 @@ pub fn security_log_path() -> Option<std::path::PathBuf> {
     Some(base.join("remodedesk").join("security.log"))
 }
 
+/// 设置文件路径（#34）
+pub fn settings_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))?;
+    Some(base.join("remodedesk").join("settings.json"))
+}
 /// 授权配置路径
 pub fn access_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("APPDATA")

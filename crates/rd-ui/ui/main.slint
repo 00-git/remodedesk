@@ -5,6 +5,69 @@ import { Switch } from "std-widgets.slint";
 //
 // 视频不画在这里：D3D11 播放器是原生子窗口，由 rd play --parent 嵌进本窗口。
 
+// 设置页的一行：标题 + 副标题 + 开关（#34）
+component SettingRow inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> checked: false;
+    callback toggled(bool);
+
+    height: 46px;
+    horizontal-stretch: 1;
+
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                font-size: 14px;
+                color: #1d2330;
+            }
+            Text {
+                text: root.subtitle;
+                font-size: 12px;
+                color: #8a94a6;
+                overflow: elide;
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Switch {
+            checked: root.checked;
+            toggled => { root.toggled(self.checked); }
+        }
+    }
+}
+
+// 只读的行（快捷键说明）
+component InfoRow inherits Rectangle {
+    in property <string> title;
+    in property <string> value;
+
+    height: 46px;
+    horizontal-stretch: 1;
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        Text {
+            text: root.title;
+            font-size: 14px;
+            color: #1d2330;
+            vertical-alignment: center;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Text {
+            text: root.value;
+            font-size: 12px;
+            color: #8a94a6;
+            vertical-alignment: center;
+        }
+    }
+}
+
 export struct DeviceRow {
     id: string,
     addr: string,
@@ -47,6 +110,21 @@ export component AppWindow inherits Window {
     callback copy-share();
     callback rotate-code();
     callback connect-partner(string, string);
+
+    // ---- 设置页（#34）----
+    in-out property <bool> settings-page: false;
+    in-out property <int> settings-tab: 0;
+    in-out property <bool> s-autostart: false;
+    in-out property <bool> s-prevent-sleep: false;
+    in-out property <bool> s-keep-awake: true;
+    in-out property <bool> s-tray: false;
+    in-out property <bool> s-send-keys: true;
+    in-out property <bool> s-punch: true;
+    in-out property <bool> s-allow-control: true;
+    in-out property <bool> s-allow-assist: false;
+    in-out property <string> s-listen-port: "9000";
+    callback setting-toggled(string, bool) -> bool;
+    callback listen-port-saved(string);
 
     title: "remodedesk";
     no-frame: true;
@@ -298,7 +376,7 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                             padding-left: 16px;
                         }
-                        touch-settings := TouchArea { clicked => { root.toolbar("设置"); } }
+                        touch-settings := TouchArea { clicked => { root.settings-page = true; root.toolbar("设置"); } }
                     }
                 }
             }
@@ -597,4 +675,174 @@ export component AppWindow inherits Window {
                 vertical-alignment: center;
             }
         }
-    }}
+    }
+    // ---- 设置页（#34）----
+    if root.settings-page : Rectangle {
+        x: 160px;
+        y: 44px;
+        width: root.width - 160px;
+        height: root.height - 44px;
+        background: #ffffff;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 8px;
+
+            Text {
+                text: "← 返回";
+                font-size: 13px;
+                color: root.text-sub;
+                height: 22px;
+                vertical-alignment: center;
+                TouchArea { clicked => { root.settings-page = false; } }
+            }
+
+            HorizontalLayout {
+                spacing: 18px;
+                for name[i] in ["常规", "安全", "键盘", "网络"] : Text {
+                    text: name;
+                    font-size: 14px;
+                    font-weight: i == root.settings-tab ? 600 : 400;
+                    color: i == root.settings-tab ? root.accent : root.text-main;
+                    height: 28px;
+                    vertical-alignment: center;
+                    TouchArea { clicked => { root.settings-tab = i; } }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Rectangle { height: 1px; background: root.line; }
+
+            if root.settings-tab == 0 : VerticalLayout {
+                spacing: 0px;
+                SettingRow {
+                    title: "开机自动启动";
+                    subtitle: "登录 Windows 后自动运行，注册表 HKCU\\Run 里留一项";
+                    checked: root.s-autostart;
+                    toggled(v) => { if root.setting-toggled("autostart", v) { root.s-autostart = v; } else { root.s-autostart = v; root.s-autostart = !v; } }
+                }
+                Rectangle { height: 1px; background: root.line; }
+                SettingRow {
+                    title: "防止电脑休眠";
+                    subtitle: "程序运行时阻止系统进入睡眠";
+                    checked: root.s-prevent-sleep;
+                    toggled(v) => { if root.setting-toggled("prevent_sleep", v) { root.s-prevent_sleep = v; } else { root.s-prevent_sleep = v; root.s-prevent_sleep = !v; } }
+                }
+                Rectangle { height: 1px; background: root.line; }
+                SettingRow {
+                    title: "被控时保持唤醒";
+                    subtitle: "有人连着本机时不睡眠、不锁屏";
+                    checked: root.s-keep-awake;
+                    toggled(v) => { if root.setting-toggled("keep_awake_while_controlled", v) { root.s-keep-awake = v; } else { root.s-keep-awake = v; root.s-keep-awake = !v; } }
+                }
+                Rectangle { height: 1px; background: root.line; }
+                SettingRow {
+                    title: "最小化到托盘";
+                    subtitle: "关窗口不退出，缩到任务栏托盘";
+                    checked: root.s-tray;
+                    toggled(v) => { if root.setting-toggled("minimize_to_tray", v) { root.s-tray = v; } else { root.s-tray = v; root.s-tray = !v; } }
+                }
+            }
+
+            if root.settings-tab == 1 : VerticalLayout {
+                spacing: 0px;
+                SettingRow {
+                    title: "允许控制本设备";
+                    subtitle: "总开关：关掉后已配对设备也连不上";
+                    checked: root.s-allow-control;
+                    toggled(v) => { if root.setting-toggled("allow_control", v) { root.s-allow_control = v; } else { root.s-allow_control = v; root.s-allow_control = !v; } }
+                }
+                Rectangle { height: 1px; background: root.line; }
+                SettingRow {
+                    title: "允许他人远程协助";
+                    subtitle: "关掉后陌生人即使拿到验证码也进不来";
+                    checked: root.s-allow-assist;
+                    toggled(v) => { if root.setting-toggled("allow_assist", v) { root.s-allow_assist = v; } else { root.s-allow_assist = v; root.s-allow_assist = !v; } }
+                }
+                Rectangle { height: 1px; background: root.line; }
+                InfoRow {
+                    title: "验证码方式";
+                    value: root.fixed-mode ? "使用固定验证码" : "仅使用临时验证码";
+                }
+                Rectangle { height: 1px; background: root.line; }
+                InfoRow {
+                    title: "客户端锁定";
+                    value: "设置密码后可用（rd access password set）";
+                }
+            }
+
+            if root.settings-tab == 2 : VerticalLayout {
+                spacing: 0px;
+                InfoRow { title: "控制端全屏"; value: "Ctrl+Alt+F"; }
+                Rectangle { height: 1px; background: root.line; }
+                InfoRow { title: "切换屏幕"; value: "Ctrl+Alt+→"; }
+                Rectangle { height: 1px; background: root.line; }
+                InfoRow { title: "退出远控"; value: "Ctrl+Alt+Q"; }
+                Rectangle { height: 1px; background: root.line; }
+                SettingRow {
+                    title: "发送系统快捷键到被控端";
+                    subtitle: "开启后 Alt+Tab 之类会透传到对方，本机不再响应";
+                    checked: root.s-send-keys;
+                    toggled(v) => { if root.setting-toggled("send_system_keys", v) { root.s-send-keys = v; } else { root.s-send-keys = v; root.s-send-keys = !v; } }
+                }
+            }
+
+            if root.settings-tab == 3 : VerticalLayout {
+                spacing: 0px;
+                HorizontalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: "监听端口"; font-size: 14px; color: root.text-main; }
+                        Text { text: "被控端等待连接用的 UDP 端口，默认 9000"; font-size: 12px; color: root.text-sub; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Rectangle {
+                        width: 90px;
+                        height: 30px;
+                        border-radius: 6px;
+                        background: #f7f9fc;
+                        border-width: 1px;
+                        border-color: #dbe3ee;
+                        TextInput {
+                            text <=> root.s-listen-port;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Button {
+                        text: "保存";
+                        clicked => { root.listen-port-saved(root.s-listen-port); }
+                    }
+                }
+                Rectangle { height: 1px; background: root.line; }
+                SettingRow {
+                    title: "打洞";
+                    subtitle: "允许通过公共 STUN 做 NAT 打洞；关掉只走局域网 / 自建信令";
+                    checked: root.s-punch;
+                    toggled(v) => { if root.setting-toggled("punch", v) { root.s-punch = v; } else { root.s-punch = v; root.s-punch = !v; } }
+                }
+                Rectangle { height: 1px; background: root.line; }
+                InfoRow { title: "代理设置"; value: "不使用（暂不支持）"; }
+                Rectangle { height: 1px; background: root.line; }
+                InfoRow {
+                    title: "网络诊断";
+                    value: "命令行执行 rd netdiag 查看 NAT / IPv6 / CGNAT";
+                }
+            }
+
+            Rectangle { vertical-stretch: 1; }
+
+            Text {
+                text: root.status;
+                font-size: 12px;
+                color: root.text-sub;
+                height: 18px;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

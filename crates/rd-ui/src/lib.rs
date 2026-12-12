@@ -42,6 +42,22 @@ pub struct UiCallbacks {
     pub on_copy_share: Box<dyn Fn(String) -> bool>,
     pub on_rotate_code: Box<dyn Fn() -> String>,
     pub on_connect_partner: Box<dyn Fn(String, String)>,
+    /// 设置页（#34）：按名字改开关、保存监听端口。返回是否真的生效（界面据此回滚开关）
+    pub on_setting_toggled: Box<dyn Fn(String, bool) -> bool>,
+    pub on_listen_port_saved: Box<dyn Fn(String)>,
+}
+
+/// 设置页的初始状态
+pub struct SettingsState {
+    pub autostart: bool,
+    pub prevent_sleep: bool,
+    pub keep_awake_while_controlled: bool,
+    pub minimize_to_tray: bool,
+    pub send_system_keys: bool,
+    pub punch_enabled: bool,
+    pub listen_port: u16,
+    pub allow_control: bool,
+    pub allow_assist: bool,
 }
 
 /// 远程协助页的初始状态
@@ -56,6 +72,7 @@ pub fn run(
     my_id: String,
     devices: Vec<DeviceItem>,
     assist: AssistState,
+    settings: SettingsState,
     cb: UiCallbacks,
 ) -> Result<(), String> {
     // 回调要活到事件循环结束，先把它们从结构体里取出来（不能借用参数）
@@ -72,6 +89,8 @@ pub fn run(
         on_copy_share,
         on_rotate_code,
         on_connect_partner,
+        on_setting_toggled,
+        on_listen_port_saved,
     } = cb;
 
     let app = AppWindow::new().map_err(|e| format!("创建窗口失败: {e}"))?;
@@ -88,6 +107,15 @@ pub fn run(
     app.set_fixed_mode(assist.fixed_mode);
     app.set_partner_id("".into());
     app.set_partner_code("".into());
+    app.set_s_autostart(settings.autostart);
+    app.set_s_prevent_sleep(settings.prevent_sleep);
+    app.set_s_keep_awake(settings.keep_awake_while_controlled);
+    app.set_s_tray(settings.minimize_to_tray);
+    app.set_s_send_keys(settings.send_system_keys);
+    app.set_s_punch(settings.punch_enabled);
+    app.set_s_allow_control(settings.allow_control);
+    app.set_s_allow_assist(settings.allow_assist);
+    app.set_s_listen_port(settings.listen_port.to_string().into());
 
     {
         let app_weak = app.as_weak();
@@ -136,9 +164,7 @@ pub fn run(
         app.on_toolbar(move |label| {
             let label = label.to_string();
             if let Some(a) = app_weak.upgrade() {
-                if label == "设置" {
-                    a.set_status("设置页还没做（#34）".into());
-                } else {
+                if label != "设置" {
                     a.set_status(format!("{label}：即将支持").into());
                 }
             }
@@ -241,6 +267,44 @@ pub fn run(
                 a.set_status(format!("正在连接 {digits} …").into());
             }
             (on_connect_partner)(digits, code.to_string());
+        });
+    }
+
+    // ---- 设置页（#34）----
+    {
+        let app_weak = app.as_weak();
+        app.on_setting_toggled(move |key, on| {
+            let key = key.to_string();
+            let ok = (on_setting_toggled)(key.clone(), on);
+            if let Some(a) = app_weak.upgrade() {
+                a.set_status(
+                    if ok {
+                        format!("已{}：{key}", if on { "开启" } else { "关闭" })
+                    } else {
+                        format!("{key} 没改成（看控制台输出）")
+                    }
+                    .into(),
+                );
+            }
+            ok
+        });
+    }
+    {
+        let app_weak = app.as_weak();
+        app.on_listen_port_saved(move |port| {
+            let text = port.to_string();
+            let ok = text.parse::<u16>().map(|p| p >= 1024).unwrap_or(false);
+            (on_listen_port_saved)(text);
+            if let Some(a) = app_weak.upgrade() {
+                a.set_status(
+                    if ok {
+                        "端口已保存，下次启动被控端生效".to_string()
+                    } else {
+                        "端口不合法：1024~65535".to_string()
+                    }
+                    .into(),
+                );
+            }
         });
     }
 
