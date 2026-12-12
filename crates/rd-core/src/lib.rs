@@ -9,6 +9,7 @@ pub const CRATE_NAME: &str = "rd-core";
 
 pub mod identity;
 pub mod codec;
+pub mod access;
 pub mod trust;
 pub mod handshake;
 pub mod devices;
@@ -364,7 +365,15 @@ pub mod proto {
     }
 }
 
-/// 已授权设备列表文件路径
+/// 授权配置（新版，取代 `trusted.txt`）
+pub fn access_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))?;
+    Some(base.join("remodedesk").join("access.json"))
+}
+
+/// 已授权设备列表文件路径（旧格式，仅用于迁移）
 pub fn trust_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("APPDATA")
         .map(std::path::PathBuf::from)

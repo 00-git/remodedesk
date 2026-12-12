@@ -1,26 +1,17 @@
-//! 已授权设备列表（对应 issue #9 的 authorized_keys）。
-//!
-//! 配对成功后，被控端把这台控制端的公钥记下来；之后控制端用一个挑战签名就能连，
-//! 不需要每次输入密码。
-//!
-//! 存储为纯文本，一行一台设备（`\t` 分隔），方便用户直接查看、备份和 grep：
-//!
-//! ```text
-//! 公钥hex	权限	添加时间(秒)	备注名
-//! ```
-//!
-//! 权限分三档，对应 UI 里的"仅查看 / 完整控制 / 完整控制 + 文件与剪贴板"。
-
+//! 已授权设备列表
 use crate::identity::{format_id, id_matches};
 
 /// 设备被授予的权限
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Permission {
     /// 只能看，不能操作
+    #[serde(rename = "view")]
     ViewOnly,
     /// 可以操作键鼠
+    #[serde(rename = "control")]
     Control,
     /// 键鼠 + 文件传输 + 剪贴板同步
+    #[serde(rename = "full")]
     Full,
 }
 
