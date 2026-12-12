@@ -266,6 +266,63 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "group" => {
+            use rd_core::group::GroupKey;
+            let sub = std::env::args().nth(2).unwrap_or_else(|| "show".into());
+            match sub.as_str() {
+                "new" => match GroupKey::generate().and_then(|k| k.save().map(|_| k)) {
+                    Ok(k) => println!("群组密钥已生成：{}", k.to_hex()),
+                    Err(e) => {
+                        eprintln!("生成失败: {e}");
+                        return std::process::ExitCode::from(1);
+                    }
+                },
+                "show" => match GroupKey::load() {
+                    Some(k) => println!("群组密钥：{}", k.to_hex()),
+                    None => println!("未设置。rd group new 生成，或 rd group import <64位hex>"),
+                },
+                "import" => match std::env::args().nth(3) {
+                    Some(hex) => match GroupKey::from_hex(&hex).and_then(|k| k.save().map(|_| k)) {
+                        Ok(k) => println!("已导入群组密钥：{}", k.to_hex()),
+                        Err(e) => {
+                            eprintln!("导入失败: {e}");
+                            return std::process::ExitCode::from(1);
+                        }
+                    },
+                    None => {
+                        eprintln!("用法: rd group import <64位hex>");
+                        return std::process::ExitCode::from(1);
+                    }
+                },
+                "sync" => {
+                    let Some(key) = GroupKey::load() else {
+                        eprintln!("还没有群组密钥（rd group new 或 import）");
+                        return std::process::ExitCode::from(1);
+                    };
+                    let mut list = rd_core::devices::DeviceList::load();
+                    let got = rd_net::groupsync::pull(&key, std::time::Duration::from_secs(2));
+                    let mut merged = 0;
+                    for (from, other) in &got {
+                        for e in other.recent() {
+                            if list.touch(&e.id, &e.addr, &e.name, e.last_seen) {
+                                merged += 1;
+                            }
+                        }
+                        println!("  来自 {from}：{} 台", other.len());
+                    }
+                    if list.save().is_err() {
+                        eprintln!("保存失败");
+                        return std::process::ExitCode::from(1);
+                    }
+                    println!("同步完成，新增 {merged} 台");
+                }
+                other => {
+                    eprintln!("未知子命令: {other}（new / show / import / sync）");
+                    return std::process::ExitCode::from(1);
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
         "scan" => {
             // 扫描本网段（#14）：逐主机发「谁在线」，只扫自己的 /24
             let base = match std::env::args().nth(2) {

@@ -19,6 +19,7 @@ pub mod stun;
 pub mod netdiag;
 pub mod lan;
 pub mod mdns;
+pub mod groupsync;
 pub mod candidate;
 pub mod rendezvous;
 

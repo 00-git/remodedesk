@@ -95,6 +95,13 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
         if !cfg.allow_control {
             eprintln!("提示：总开关已关闭（rd access allow-control on），连接会被直接拒绝。");
         }
+        // 群组同步：配了群组密钥就应答设备列表同步
+        if let Some(key) = rd_core::group::GroupKey::load() {
+            let list = rd_core::devices::DeviceList::load();
+            if rd_net::groupsync::spawn_responder(key, list).is_some() {
+                println!("群组同步      UDP {}（rd group sync 可交换设备列表）", rd_net::groupsync::port());
+            }
+        }
         // 局域网发现：等握手的同时应答"谁在找这个识别码"，让控制端只输码就能连
         if rd_net::lan::spawn_responder(id.device_id_digits(), port, id.fingerprint()).is_some() {
             println!("局域网发现    UDP {}（同网段可只输识别码连接）", rd_net::lan::port());

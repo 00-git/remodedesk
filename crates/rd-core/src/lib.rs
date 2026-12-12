@@ -5,6 +5,7 @@ pub mod identity;
 pub mod codec;
 pub mod access;
 pub mod security;
+pub mod group;
 pub mod trust;
 pub mod handshake;
 pub mod devices;
