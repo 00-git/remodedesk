@@ -583,24 +583,25 @@ fn main() -> std::process::ExitCode {
                 }
             };
             let devices = rd_core::devices::DeviceList::load();
-            let peer = match rd_net::rendezvous::resolve(
+            let resolved = match rd_net::rendezvous::resolve_verbose(
                 code,
                 &devices,
                 std::time::Duration::from_secs(2),
             ) {
-                Ok(addrs) => match addrs.first().copied() {
-                    Some(a) => a,
-                    None => {
-                        eprintln!("解析不到可用地址");
-                        return std::process::ExitCode::from(1);
-                    }
-                },
+                Ok(r) => r,
                 Err(e) => {
                     eprintln!("{e}");
                     return std::process::ExitCode::from(1);
                 }
             };
-            println!("识别码解析   {code} → {peer}（来源：记忆地址）");
+            let Some(peer) = resolved.addrs.first().copied() else {
+                eprintln!("解析不到可用地址");
+                return std::process::ExitCode::from(1);
+            };
+            println!(
+                "识别码解析   {code} → {peer}（来源：{}）",
+                resolved.source.label()
+            );
             match play(0, Some(peer)) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(e) => {

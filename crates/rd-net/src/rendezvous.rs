@@ -2,8 +2,8 @@
 //!
 //! 对应 issue #11 的三级解析，自上而下尝试，前一级命中就不再往下走：
 //!
-//! 1. 局域网广播（#46，未实现）
-//! 2. 记忆地址（本模块，已实现）——上次连过的地址，纯本地，不发包
+//! 1. 局域网广播（`lan`，#46，已实现）——同网段对端会应答，< 1 秒
+//! 2. 记忆地址（本模块）——上次连过的地址，纯本地，不发包
 //! 3. DHT 公告（#11 第 4 步，未实现）
 //!
 //! 上层只调用 [`resolve`]，加新的一级不影响调用点。
@@ -48,20 +48,63 @@ impl std::fmt::Display for ResolveError {
 
 impl std::error::Error for ResolveError {}
 
+/// 地址是从哪一级解析出来的（决定给用户的提示文案）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// 局域网广播
+    Lan,
+    /// 上次连过的地址
+    Remembered,
+}
+
+impl Source {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Source::Lan => "局域网广播",
+            Source::Remembered => "记忆地址",
+        }
+    }
+}
+
+/// 解析结果：候选地址 + 来源
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    pub addrs: Vec<SocketAddr>,
+    pub source: Source,
+}
+
 /// 把识别码解析成候选地址，按尝试顺序排列。
 ///
-/// `timeout` 是网络级的整体预算（第①/③级用）。本轮只有本地记忆地址，
-/// 不消耗时间也不发包，所以现在不生效；参数保留是为了避免后续加级时改签名。
+/// `timeout` 是解析总预算：第①级（广播）最多用 0.8 秒，剩余时间留给后续的
+/// 网络级解析（DHT）。第②级是本地查表，不消耗时间也不发包。
 pub fn resolve(
     code: Code,
     devices: &DeviceList,
     timeout: Duration,
 ) -> Result<Vec<SocketAddr>, ResolveError> {
-    let _ = timeout;
+    resolve_verbose(code, devices, timeout).map(|r| r.addrs)
+}
+
+/// 同 [`resolve`]，额外返回地址来自哪一级，供界面/命令行显示
+pub fn resolve_verbose(
+    code: Code,
+    devices: &DeviceList,
+    timeout: Duration,
+) -> Result<Resolved, ResolveError> {
+    // 第①级：局域网广播。命中就不必再看历史地址——对端可能已经换了 IP。
+    // 预算封顶 0.8 秒（#11 要求局域网 < 1 秒），外层 timeout 更小就听外层的。
+    let lan_budget = timeout.min(crate::lan::QUERY_BUDGET);
+    let answers = crate::lan::query(&code.digits(), lan_budget);
+    if let Some((from, ans)) = answers.first() {
+        return Ok(Resolved {
+            addrs: vec![SocketAddr::new(from.ip(), ans.port)],
+            source: Source::Lan,
+        });
+    }
 
     // 第②级：记忆地址
     let Some(entry) = devices.find(&code.digits()) else {
-        // 第①级（广播）与第③级（公告）尚未实现，到这里就是没找到
+        // 第③级（公告）尚未实现，到这里就是没找到
         return Err(ResolveError::NoHistory);
     };
     let addr = entry
@@ -69,7 +112,10 @@ pub fn resolve(
         .trim()
         .parse::<SocketAddr>()
         .map_err(|_| ResolveError::NotResolved)?;
-    Ok(vec![addr])
+    Ok(Resolved {
+        addrs: vec![addr],
+        source: Source::Remembered,
+    })
 }
 
 #[cfg(test)]
@@ -89,14 +135,16 @@ mod tests {
     #[test]
     fn remembered_address_is_resolved() {
         let list = devices_with(1, "192.168.1.10:9000");
-        let got = resolve(code(1), &list, Duration::from_secs(2)).unwrap();
+        let got = resolve(code(1), &list, short_budget()).unwrap();
         assert_eq!(got, vec!["192.168.1.10:9000".parse().unwrap()]);
+        let verbose = resolve_verbose(code(1), &list, short_budget()).unwrap();
+        assert_eq!(verbose.source, Source::Remembered);
     }
 
     #[test]
     fn ipv6_address_is_resolved() {
         let list = devices_with(2, "[2408:8207:1234::5]:9000");
-        let got = resolve(code(2), &list, Duration::from_secs(2)).unwrap();
+        let got = resolve(code(2), &list, short_budget()).unwrap();
         assert_eq!(got, vec!["[2408:8207:1234::5]:9000".parse().unwrap()]);
     }
 
@@ -104,7 +152,7 @@ mod tests {
     fn unknown_code_has_no_history() {
         let list = devices_with(3, "192.168.1.10:9000");
         assert_eq!(
-            resolve(code(4), &list, Duration::from_secs(2)),
+            resolve(code(4), &list, short_budget()),
             Err(ResolveError::NoHistory)
         );
     }
@@ -113,7 +161,7 @@ mod tests {
     fn empty_list_has_no_history() {
         let list = DeviceList::new();
         assert_eq!(
-            resolve(code(5), &list, Duration::from_secs(2)),
+            resolve(code(5), &list, short_budget()),
             Err(ResolveError::NoHistory)
         );
     }
@@ -122,7 +170,7 @@ mod tests {
     fn broken_address_is_not_resolved() {
         let list = devices_with(6, "这不是地址");
         assert_eq!(
-            resolve(code(6), &list, Duration::from_secs(2)),
+            resolve(code(6), &list, short_budget()),
             Err(ResolveError::NotResolved)
         );
     }
@@ -132,7 +180,12 @@ mod tests {
         // 用户输入带空格/连字符也能命中（Code::parse 归一化后再查）
         let list = devices_with(7, "10.0.0.2:9000");
         let parsed = Code::parse(&code(7).format()).unwrap();
-        let got = resolve(parsed, &list, Duration::from_secs(2)).unwrap();
+        let got = resolve(parsed, &list, short_budget()).unwrap();
         assert_eq!(got, vec!["10.0.0.2:9000".parse().unwrap()]);
+    }
+
+    /// 单元测试里缩短广播等待，避免每条用例白等 0.8 秒
+    fn short_budget() -> Duration {
+        Duration::from_millis(1)
     }
 }

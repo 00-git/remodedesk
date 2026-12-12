@@ -16,6 +16,7 @@
 //! ```
 
 pub mod stun;
+pub mod lan;
 pub mod rendezvous;
 
 use std::collections::HashMap;

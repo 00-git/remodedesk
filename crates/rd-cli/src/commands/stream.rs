@@ -65,6 +65,10 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
         println!("本机识别码    {}", id.device_id());
         println!("配对码        {code}");
         println!("监听端口      {port}（等控制端连上来）");
+        // 局域网发现：等握手的同时应答"谁在找这个识别码"，让控制端只输码就能连
+        if rd_net::lan::spawn_responder(id.device_id_digits(), port, id.fingerprint()).is_some() {
+            println!("局域网发现    UDP {}（同网段可只输识别码连接）", rd_net::lan::port());
+        }
         let mut trust = rd_core::trust::TrustStore::load();
         let (s, peer) = secure::host_handshake_on_sender(
             &bound,
