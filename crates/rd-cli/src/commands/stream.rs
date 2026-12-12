@@ -104,6 +104,14 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
         })?;
         let mut b = bound;
         b.connect_to(peer)?;
+        // 握手后探测 MTU：IPv6 下 1200 字节分片只剩 8 字节余量，降级比卡死好
+        match b.probe_mtu() {
+            Some(cap) => println!("MTU 探测      可用，payload 上限 {cap} 字节"),
+            None => {
+                b.set_payload_cap(rd_net::MIN_PAYLOAD);
+                println!("MTU 探测      未收到应答，payload 降到 {} 字节", rd_net::MIN_PAYLOAD);
+            }
+        }
         record_device(&s.peer_pubkey, &peer.to_string(), "");
         println!("控制端已连接  {peer}（已记入设备列表）");
         host_session = Some(s);
@@ -689,6 +697,9 @@ pub fn record_device(peer_pubkey: &[u8; 32], addr: &str, name: &str) {
         .unwrap_or(0);
     let mut list = rd_core::devices::DeviceList::load();
     if list.touch(&id, addr, name, now) {
+        // 顺手记一次 IPv6 成功，供下次候选排序（#42）
+        let is_v6 = addr.starts_with('[');
+        list.note_outcome(&id, is_v6, true, 0);
         let _ = list.save();
     }
 }

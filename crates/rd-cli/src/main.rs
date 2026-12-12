@@ -608,10 +608,39 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::from(1);
                 }
             };
-            let Some(peer) = resolved.addrs.first().copied() else {
-                eprintln!("解析不到可用地址");
-                return std::process::ExitCode::from(1);
+            let mut peer = match resolved.addrs.first().copied() {
+                Some(a) => a,
+                None => {
+                    eprintln!("解析不到可用地址");
+                    return std::process::ExitCode::from(1);
+                }
             };
+            // 多个候选时并发竞速，第一个回包的胜出（#42）
+            if resolved.addrs.len() > 1 {
+                let cands: Vec<rd_net::candidate::Candidate> = resolved
+                    .addrs
+                    .iter()
+                    .map(|a| rd_net::candidate::Candidate::new(*a))
+                    .collect();
+                let sock = match std::net::UdpSocket::bind(("0.0.0.0", 0)) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("绑定探测端口失败: {e}");
+                        return std::process::ExitCode::from(1);
+                    }
+                };
+                match rd_net::candidate::race(
+                    &sock,
+                    &cands,
+                    std::time::Duration::from_secs(2),
+                ) {
+                    Some(won) => {
+                        println!("候选竞速     {} 个候选，{} 胜出（{}ms）", cands.len(), won.addr, won.rtt_ms);
+                        peer = won.addr;
+                    }
+                    None => println!("候选竞速     全部无应答，按解析顺序尝试 {}", peer),
+                }
+            }
             println!(
                 "识别码解析   {code} → {peer}（来源：{}）",
                 resolved.source.label()

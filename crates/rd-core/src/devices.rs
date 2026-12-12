@@ -12,6 +12,12 @@ pub struct DeviceEntry {
     /// Unix 秒
     pub last_seen: u64,
     pub name: String,
+    /// IPv6 成功次数（#42 的优先级依据）
+    pub v6_ok: u32,
+    /// IPv6 连续失败次数
+    pub v6_fail: u32,
+    /// 最近一次成功连接的 RTT（毫秒，0 = 未知）
+    pub rtt_ms: u32,
 }
 
 #[derive(Debug, Default)]
@@ -52,6 +58,9 @@ impl DeviceList {
             } else {
                 name.to_string()
             },
+            v6_ok: 0,
+            v6_fail: 0,
+            rtt_ms: 0,
         });
         entry.addr = addr.to_string();
         entry.last_seen = now;
@@ -59,6 +68,25 @@ impl DeviceList {
             entry.name = name.to_string();
         }
         self.trim();
+        true
+    }
+
+    /// 记录一次连接结果（IPv6 计数与 RTT，供 #42 的候选排序使用）
+    pub fn note_outcome(&mut self, id: &str, is_v6: bool, ok: bool, rtt_ms: u32) -> bool {
+        let Some(e) = self.map.get_mut(&normalize_id(id)) else {
+            return false;
+        };
+        if is_v6 {
+            if ok {
+                e.v6_ok = e.v6_ok.saturating_add(1);
+                e.v6_fail = 0;
+            } else {
+                e.v6_fail = e.v6_fail.saturating_add(1);
+            }
+        }
+        if ok && rtt_ms > 0 {
+            e.rtt_ms = rtt_ms;
+        }
         true
     }
 
@@ -96,10 +124,13 @@ impl DeviceList {
 
     pub fn to_text(&self) -> String {
         let mut s = String::from("# remodedesk 最近连接的设备（删掉某行 = 忘记它）\n");
-        s.push_str("# 识别码\t地址\t最后连接时间\t备注名\n");
+        s.push_str("# 识别码\t地址\t最后连接时间\t备注名\tv6成功\tv6失败\trtt_ms\n");
         for e in self.recent() {
             let name = e.name.replace(['\t', '\n', '\r'], " ");
-            s.push_str(&format!("{}\t{}\t{}\t{}\n", e.id, e.addr, e.last_seen, name));
+            s.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                e.id, e.addr, e.last_seen, name, e.v6_ok, e.v6_fail, e.rtt_ms
+            ));
         }
         s
     }
@@ -116,6 +147,10 @@ impl DeviceList {
                 continue;
             };
             let name = it.next().unwrap_or("未命名设备").trim();
+            // 后三列是 #42 加的，旧文件缺列按 0 处理
+            let v6_ok = it.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            let v6_fail = it.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            let rtt_ms = it.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
             let Ok(last_seen) = ts.trim().parse::<u64>() else {
                 continue;
             };
@@ -130,6 +165,9 @@ impl DeviceList {
                     addr: addr.trim().to_string(),
                     last_seen,
                     name: name.to_string(),
+                    v6_ok,
+                    v6_fail,
+                    rtt_ms,
                 },
             );
         }
@@ -241,5 +279,28 @@ mod tests {
         assert!(d.remove("151 837 696"));
         assert!(!d.remove("151837696"));
         assert!(d.is_empty());
+    }
+
+    #[test]
+    fn old_four_column_lines_still_parse() {
+        // #42 之前只有 4 列，读到旧文件不能丢设备
+        let text = "# 头\n123456782\t127.0.0.1:9000\t100\t老设备\n";
+        let d = DeviceList::parse(text);
+        assert_eq!(d.len(), 1);
+        let e = d.find("123456782").unwrap();
+        assert_eq!(e.name, "老设备");
+        assert_eq!((e.v6_ok, e.v6_fail, e.rtt_ms), (0, 0, 0));
+    }
+
+    #[test]
+    fn note_outcome_tracks_ipv6_failures() {
+        let mut d = DeviceList::new();
+        d.touch("123456782", "127.0.0.1:9000", "", 1);
+        assert!(d.note_outcome("123456782", true, false, 0));
+        assert!(d.note_outcome("123456782", true, false, 0));
+        assert_eq!(d.find("123456782").unwrap().v6_fail, 2);
+        assert!(d.note_outcome("123456782", true, true, 30));
+        let e = d.find("123456782").unwrap();
+        assert_eq!((e.v6_ok, e.v6_fail, e.rtt_ms), (1, 0, 30));
     }
 }

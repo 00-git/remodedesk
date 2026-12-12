@@ -18,6 +18,7 @@
 pub mod stun;
 pub mod netdiag;
 pub mod lan;
+pub mod candidate;
 pub mod rendezvous;
 
 use std::collections::HashMap;
@@ -111,6 +112,8 @@ pub const MAGIC: u16 = 0x5244;
 pub const VERSION: u8 = 2;
 pub const HEADER_LEN: usize = 24;
 pub const MAX_PAYLOAD: usize = 1200;
+/// 探测失败时允许降到的最小分片
+pub const MIN_PAYLOAD: usize = 800;
 
 pub const FLAG_KEYFRAME: u8 = 0b0000_0001;
 pub const FLAG_LAST: u8 = 0b0000_0010;
@@ -261,11 +264,25 @@ pub fn fragment_with(
     data: &[u8],
     ts_us: u64,
 ) -> Vec<Vec<u8>> {
-    let total = data.len().div_ceil(MAX_PAYLOAD).max(1);
+    fragment_with_cap(stream, seq, keyframe, encrypted, MAX_PAYLOAD, data, ts_us)
+}
+
+/// 同上，但分片上限可调（MTU 探测后下调，避免 IPv6 分片）
+pub fn fragment_with_cap(
+    stream: u16,
+    seq: u32,
+    keyframe: bool,
+    encrypted: bool,
+    cap: usize,
+    data: &[u8],
+    ts_us: u64,
+) -> Vec<Vec<u8>> {
+    let cap = cap.clamp(MIN_PAYLOAD, MAX_PAYLOAD);
+    let total = data.len().div_ceil(cap).max(1);
     let mut out = Vec::with_capacity(total);
     for i in 0..total {
-        let start = i * MAX_PAYLOAD;
-        let end = (start + MAX_PAYLOAD).min(data.len());
+        let start = i * cap;
+        let end = (start + cap).min(data.len());
         let chunk = &data[start..end];
         let mut h = Header::new(
             seq,
@@ -338,6 +355,8 @@ pub struct UdpSender {
     pub bytes_sent: u64,
     /// 握手完成后的会话密钥；设置后帧与控制包全部加密
     session: Option<std::sync::Arc<rd_core::handshake::Session>>,
+    /// 单个分片的 payload 上限（MTU 探测后可下调）
+    payload_cap: usize,
 }
 
 /// 接收端喊「给我一个 IDR」用的控制包。
@@ -347,12 +366,87 @@ pub const KEYFRAME_REQUEST: &[u8] = b"RDKF";
 /// 接收端反馈给发送端的目标帧率（自适应节流）
 pub const RATE: &[u8] = b"RDRT";
 pub const PING: &[u8] = b"RDPG";
+/// MTU 探测：`RDMT` + u32 长度 + 填充
+pub const MTU_PROBE: &[u8] = b"RDMT";
+/// MTU 探测应答
+pub const MTU_ACK: &[u8] = b"RDMA";
 pub const PONG: &[u8] = b"RDPO";
 
+/// 绑定端口：优先双栈，失败退回 IPv4
+fn bind_dual(port: u16) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    if let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+        // Windows 的默认值不可依赖，必须显式关掉 V6ONLY
+        let _ = sock.set_only_v6(false);
+        let addr: SocketAddr = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+        if sock.bind(&addr.into()).is_ok() {
+            return Ok(sock.into());
+        }
+    }
+    UdpSocket::bind(("0.0.0.0", port))
+}
+
+/// 主动连接时按对端地址族绑定
+fn bind_for_peer(peer: SocketAddr) -> io::Result<UdpSocket> {
+    match peer {
+        SocketAddr::V6(_) => UdpSocket::bind("[::]:0"),
+        SocketAddr::V4(_) => UdpSocket::bind("0.0.0.0:0"),
+    }
+}
+
 impl UdpSender {
-/// 只绑定端口、暂不连接：被控端要先等控制端找上门，知道对方地址后再 connect。
+    /// 当前分片上限
+    pub fn payload_cap(&self) -> usize {
+        self.payload_cap
+    }
+
+    /// 调整分片上限（MTU 探测后调用）
+    pub fn set_payload_cap(&mut self, cap: usize) {
+        self.payload_cap = cap.clamp(MIN_PAYLOAD, MAX_PAYLOAD);
+    }
+
+    /// 发送端探测 MTU：从当前上限开始逐个尺寸试发，收到 RDMA 即采用
+    pub fn probe_mtu(&mut self) -> Option<usize> {
+        let mut sizes = vec![self.payload_cap, 1000, 800];
+        sizes.retain(|s| *s >= MIN_PAYLOAD && *s <= MAX_PAYLOAD);
+        sizes.dedup();
+        for cap in sizes {
+            let mut pkt = vec![0u8; HEADER_LEN + cap];
+            pkt[..4].copy_from_slice(MTU_PROBE);
+            pkt[4..8].copy_from_slice(&(cap as u32).to_le_bytes());
+            let mut ok = false;
+            for _ in 0..3 {
+                if self.sock.send(&pkt).is_err() {
+                    break;
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+                while std::time::Instant::now() < deadline {
+                    let mut buf = [0u8; 64];
+                    match self.sock.recv(&mut buf) {
+                        Ok(n) if n >= 4 && &buf[..4] == MTU_ACK => {
+                            ok = true;
+                            break;
+                        }
+                        Ok(_) => continue,
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    }
+                }
+                if ok {
+                    break;
+                }
+            }
+            if ok {
+                self.set_payload_cap(cap);
+                return Some(cap);
+            }
+        }
+        None
+    }
+    /// 只绑定端口、暂不连接：被控端要先等控制端找上门，知道对方地址后再 connect。
+    ///
+    /// 优先双栈（`[::]` + IPV6_V6ONLY=0），失败退回 IPv4——同时支持 IPv4/IPv6 对端。
     pub fn bind(port: u16) -> io::Result<Self> {
-        let sock = UdpSocket::bind(("0.0.0.0", port))?;
+        let sock = bind_dual(port)?;
         disable_udp_connreset(&sock)?;
         sock.set_nonblocking(true)?;
         Ok(Self {
@@ -361,6 +455,7 @@ impl UdpSender {
             packets_sent: 0,
             bytes_sent: 0,
             session: None,
+            payload_cap: MAX_PAYLOAD,
         })
     }
 
@@ -394,7 +489,8 @@ impl UdpSender {
     }
 
     pub fn connect(peer: SocketAddr) -> io::Result<Self> {
-        let sock = UdpSocket::bind("0.0.0.0:0")?;
+        // 按对端地址族绑定：IPv6 对端必须用 IPv6 socket
+        let sock = bind_for_peer(peer)?;
         sock.connect(peer)?;
         disable_udp_connreset(&sock)?;
         // 控制包是非阻塞轮询的，不能卡住发送循环
@@ -405,6 +501,7 @@ impl UdpSender {
             packets_sent: 0,
             bytes_sent: 0,
             session: None,
+            payload_cap: MAX_PAYLOAD,
         })
     }
 
@@ -512,11 +609,11 @@ impl UdpSender {
                 plain.extend_from_slice(&ts_us.to_le_bytes());
                 plain.extend_from_slice(data);
                 match s.seal_s2c(nonce_seq(stream, seq), &plain) {
-                    Some(ct) => fragment_with(stream, seq, keyframe, true, &ct, ts_us),
+                    Some(ct) => fragment_with_cap(stream, seq, keyframe, true, self.payload_cap, &ct, ts_us),
                     None => return Ok(0),
                 }
             }
-            None => fragment_stream(stream, seq, keyframe, data, ts_us),
+            None => fragment_with_cap(stream, seq, keyframe, false, self.payload_cap, data, ts_us),
         };
         for p in &packets {
             // socket 是非阻塞的，发送缓冲满时 send 会返回 WouldBlock(10035)。
@@ -668,11 +765,13 @@ pub struct UdpReceiver {
     session: Option<std::sync::Arc<rd_core::handshake::Session>>,
     /// 已接受的控制包计数器（防重放，UdpReceiver 侧使用）
     ctl_in_last: std::cell::Cell<u64>,
+    /// 分片上限（与发送端一致，仅记录探测结果）
+    payload_cap: usize,
 }
 
 impl UdpReceiver {
     pub fn bind(port: u16) -> io::Result<Self> {
-        let sock = UdpSocket::bind(("0.0.0.0", port))?;
+        let sock = bind_dual(port)?;
         disable_udp_connreset(&sock)?;
         // 8MB 缓冲：够 60fps 下积压半秒的包，避免解码期间溢出丢包
         let _ = set_large_recv_buffer(&sock, 8 * 1024 * 1024);
@@ -688,6 +787,7 @@ impl UdpReceiver {
             offset_samples: Vec::new(),
             session: None,
             ctl_in_last: std::cell::Cell::new(0),
+            payload_cap: MAX_PAYLOAD,
         })
     }
 
@@ -898,6 +998,15 @@ mod secure_tests {
         let outcome = outcome.expect("host ok");
         let cs = ch.on_ok(&ok).expect("client ok");
         (cs, outcome.session)
+    }
+
+    #[test]
+    fn dual_bind_can_reach_ipv6_loopback() {
+        let sock = bind_dual(0).unwrap();
+        let local = sock.local_addr().unwrap();
+        assert!(local.is_ipv6(), "双栈绑定应得到 IPv6 socket，实际 {local}");
+        let peer = std::net::UdpSocket::bind(("::1", 0)).unwrap();
+        sock.send_to(b"x", peer.local_addr().unwrap()).unwrap();
     }
 
     #[test]
