@@ -165,6 +165,20 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
     }
 
     let mut audio_seq = 0u32;
+    let mut audio_bytes = 0u64;
+    // 音频编码：默认 Opus（约 64 kbps），--audio-codec pcm 走原来的裸 PCM
+    let audio_opus = arg_after("--audio-codec").map(|v| v != "pcm").unwrap_or(true);
+    let mut audio_enc: Option<rd_win::audio_codec::AudioEncoder> = if audio_opus {
+        match rd_win::audio_codec::AudioEncoder::new(rd_win::audio_codec::DEFAULT_BITRATE) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                eprintln!("Opus 编码器不可用（{e}），退回 PCM 直传");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let audio_q: Option<std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>> =
         if std::env::args().any(|a| a == "--audio") {
             let q = std::sync::Arc::new(std::sync::Mutex::new(
@@ -368,19 +382,34 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
                         g.pop_front()
                     };
                     let Some(chunk) = chunk else { break };
-                    if let Err(e) = net.send_stream(
-                        rd_net::STREAM_AUDIO,
-                        audio_seq,
-                        false,
-                        &chunk,
-                        rd_net::now_us(),
-                    ) {
-                        eprintln!("  音频发送失败: {e}");
-                        break;
+                    // 编码成 Opus 包（一包 20 ms）；PCM 模式原样发
+                    let packets: Vec<Vec<u8>> = match audio_enc.as_mut() {
+                        Some(enc) => enc.push(&chunk),
+                        None => vec![chunk.clone()],
+                    };
+                    let stream = if audio_enc.is_some() {
+                        rd_net::STREAM_AUDIO_OPUS
+                    } else {
+                        rd_net::STREAM_AUDIO
+                    };
+                    for pkt in packets {
+                        audio_bytes += pkt.len() as u64;
+                        if let Err(e) =
+                            net.send_stream(stream, audio_seq, false, &pkt, rd_net::now_us())
+                        {
+                            eprintln!("  音频发送失败: {e}");
+                            break;
+                        }
+                        audio_seq += 1;
                     }
-                    audio_seq += 1;
-                    if audio_seq % 100 == 0 {
-                        println!("  音频 已发送 {} 块", audio_seq);
+                    if audio_seq % 100 == 0 && audio_seq > 0 {
+                        let kbps = audio_bytes as f64 * 8.0 / audio_seq as f64 / 20.0;
+                        println!(
+                            "  音频 已发送 {} 包，{} KB，约 {:.0} kbps",
+                            audio_seq,
+                            audio_bytes / 1024,
+                            kbps
+                        );
                     }
                 }
             }
@@ -500,6 +529,22 @@ pub fn play(port: u16, connect_hint: Option<std::net::SocketAddr>) -> Result<(),
             None
         };
     let mut audio_pending: Vec<u8> = Vec::new();
+    // 音频解码与音量（#4）：Opus 包解成 20 ms PCM；丢包用 PLC 补
+    let mut audio_dec: Option<rd_win::audio_codec::AudioDecoder> = match rd_win::audio_codec::AudioDecoder::new() {
+        Ok(d) => Some(d),
+        Err(e) => {
+            eprintln!("Opus 解码器不可用（{e}），只处理 PCM 音频");
+            None
+        }
+    };
+    let audio_volume: u32 = arg_after("--volume")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100)
+        .min(100);
+    let audio_muted = std::env::args().any(|a| a == "--mute");
+    let mut audio_last_seq: Option<u32> = None;
+    let mut audio_plc = 0u64;
+    let mut audio_packets = 0u64;
     let mut audio_frames = 0u64;
     let mut audio_played = 0usize;
     let mut audio_dropped = 0usize;
@@ -615,9 +660,28 @@ pub fn play(port: u16, connect_hint: Option<std::net::SocketAddr>) -> Result<(),
             Some(f) => {
                 // 非视频流（音频等）先丢掉：播放器还不认识它们，
                 // 但如果当成视频帧喂给解码器会直接花屏/报错。
-                if f.stream == rd_net::STREAM_AUDIO {
+                if f.stream == rd_net::STREAM_AUDIO || f.stream == rd_net::STREAM_AUDIO_OPUS {
                     if audio_play.is_some() {
-                        audio_pending.extend_from_slice(&f.data);
+                        if f.stream == rd_net::STREAM_AUDIO_OPUS {
+                            // 序号缺口 = 丢包：按缺的个数补 PLC，别让声音断掉
+                            if let Some(last) = audio_last_seq {
+                                let missing = f.seq.wrapping_sub(last).saturating_sub(1).min(5);
+                                if let Some(dec) = audio_dec.as_mut() {
+                                    for _ in 0..missing {
+                                        audio_pending.extend_from_slice(&dec.conceal());
+                                        audio_plc += 1;
+                                    }
+                                }
+                            }
+                            audio_last_seq = Some(f.seq);
+                            audio_packets += 1;
+                            if let Some(dec) = audio_dec.as_mut() {
+                                let pcm = dec.decode(&f.data);
+                                audio_pending.extend_from_slice(&pcm);
+                            }
+                        } else {
+                            audio_pending.extend_from_slice(&f.data);
+                        }
                         // 积压超过 1 秒就丢掉最旧的，宁可断一下，也不要越听越慢
                         const MAX_AUDIO: usize = 48_000 * 4; // 48kHz × 2ch × 2B
                         if audio_pending.len() > MAX_AUDIO {
@@ -679,18 +743,30 @@ pub fn play(port: u16, connect_hint: Option<std::net::SocketAddr>) -> Result<(),
                 // 顺手把攒下的音频喂给声卡（每帧一次，节奏正好跟视频同步）
                 if let Some(r) = audio_play.as_mut() {
                     if !audio_pending.is_empty() {
-                        let wrote = r.write(&audio_pending);
-                        if wrote > 0 {
-                            audio_pending.drain(..wrote);
-                            audio_played += wrote;
+                        // 音量/静音在写声卡前处理（#4）
+                        if audio_muted {
+                            audio_pending.clear();
+                        } else if audio_volume < 100 {
+                            rd_win::audio_codec::apply_gain(&mut audio_pending, audio_volume);
                         }
+                        if !audio_pending.is_empty() {
+                            let wrote = r.write(&audio_pending);
+                            if wrote > 0 {
+                                audio_pending.drain(..wrote);
+                                audio_played += wrote;
+                            }
+                        }
+                        // 队列深度 = 当前音频延迟（毫秒），音画偏差看它
+                        let queued_ms = audio_pending.len() as f64 / 192.0;
                         if audio_frames > 0 && audio_frames % 100 == 0 {
                             println!(
-                                "  音频 收到 {} 块，已播放 {} KB，丢弃 {} KB，排队 {} KB",
+                                "  音频 收到 {} 块（Opus {} 包，PLC {} 次），已播放 {} KB，丢弃 {} KB，排队 {:.0} ms",
                                 audio_frames,
+                                audio_packets,
+                                audio_plc,
                                 audio_played / 1024,
                                 audio_dropped / 1024,
-                                audio_pending.len() / 1024
+                                queued_ms
                             );
                         }
                     }

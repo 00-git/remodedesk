@@ -128,6 +128,8 @@ pub const FLAG_ENCRYPTED: u8 = 0b0000_0100;
 /// 流编号常量（见 issue #22）
 pub const STREAM_VIDEO: u16 = 0;
 pub const STREAM_AUDIO: u16 = 1;
+/// Opus 编码的音频（#4）：20 ms 一包，解出来仍是 48k/16bit/2ch
+pub const STREAM_AUDIO_OPUS: u16 = 4;
 pub const STREAM_INPUT: u16 = 2;
 pub const STREAM_FILE: u16 = 3;
 

@@ -113,6 +113,18 @@ impl AudioDecoder {
     }
 }
 
+/// 按百分比给 PCM 调音量（100 = 原样，0 = 静音），就地改
+pub fn apply_gain(pcm: &mut [u8], percent: u32) {
+    if percent >= 100 {
+        return;
+    }
+    let gain = percent as f32 / 100.0;
+    for c in pcm.chunks_exact_mut(2) {
+        let s = i16::from_le_bytes([c[0], c[1]]) as f32 * gain;
+        let v = s.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        c.copy_from_slice(&v.to_le_bytes());
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +193,20 @@ mod tests {
         }
         let out_peak = peak(&played);
         assert!(out_peak > 1000, "解出来应该有声音，实际峰值 {out_peak}");
+    }
+
+    #[test]
+    fn gain_scales_and_clamps() {
+        let mut pcm = vec![0u8; 4];
+        pcm[0..2].copy_from_slice(&1000i16.to_le_bytes());
+        pcm[2..4].copy_from_slice(&(-1000i16).to_le_bytes());
+        apply_gain(&mut pcm, 50);
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 500);
+        assert_eq!(i16::from_le_bytes([pcm[2], pcm[3]]), -500);
+        apply_gain(&mut pcm, 100);
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 500, "100% 不改变");
+        apply_gain(&mut pcm, 0);
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 0);
     }
 
     #[test]
