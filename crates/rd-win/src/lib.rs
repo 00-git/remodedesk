@@ -35,6 +35,8 @@ pub mod dpapi;
 pub mod gamepad;
 pub mod clipboard;
 pub mod system_settings;
+pub mod audio_codec;
+pub mod hwdec;
 
 use rd_core::caps::Capabilities;
 use rd_core::frame::Frame;
