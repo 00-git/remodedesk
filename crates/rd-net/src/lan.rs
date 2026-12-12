@@ -195,9 +195,71 @@ pub fn query_on(
     found.into_iter().collect()
 }
 
-/// 广播查询（同网段 + 回环），返回所有应答
-pub fn query(code: &str, budget: Duration) -> Vec<(SocketAddr, Answer)> {
+/// 扫描用的「谁在线」探测（#14）。应答只暴露识别码、端口与公钥指纹，
+/// 不暴露设备名与所有者信息。
+pub const SCAN_PROBE: &[u8] = b"RDW";
+
+impl Responder {
+    /// 扫描探测也要应答：局域网内可列出在线的被控端
+    pub fn handle_scan(&self, buf: &[u8]) -> Option<Vec<u8>> {
+        if buf.len() >= SCAN_PROBE.len() && &buf[..SCAN_PROBE.len()] == SCAN_PROBE {
+            Some(encode_answer(&Answer {
+                code: self.code.clone(),
+                port: self.port,
+                fingerprint: self.fingerprint.clone(),
+            }))
+        } else {
+            None
+        }
+    }
+}
+
+/// 一个 C 段里的可用主机（1..=254）
+pub fn hosts_in_subnet(base: std::net::Ipv4Addr) -> Vec<std::net::Ipv4Addr> {
+    let o = base.octets();
+    (1..=254)
+        .map(|h| std::net::Ipv4Addr::new(o[0], o[1], o[2], h))
+        .collect()
+}
+
+/// 扫描一个 /24 网段：逐主机发「谁在线」，限速 + 有界等待
+pub fn scan(base: std::net::Ipv4Addr, lan_port: u16, budget: Duration) -> Vec<(SocketAddr, Answer)> {
     let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)) else {
+        return Vec::new();
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+    let hosts = hosts_in_subnet(base);
+    let deadline = Instant::now() + budget;
+    let mut idx = 0;
+    let mut next_send = Instant::now();
+    let mut found: BTreeMap<SocketAddr, Answer> = BTreeMap::new();
+    let mut buf = [0u8; MAX_PACKET];
+
+    while Instant::now() < deadline && idx < hosts.len() {
+        if Instant::now() >= next_send {
+            // 每批 32 个，间隔 150ms：260 个地址约 1.2 秒发完
+            for _ in 0..32 {
+                if idx >= hosts.len() {
+                    break;
+                }
+                let target = SocketAddr::new(std::net::IpAddr::V4(hosts[idx]), lan_port);
+                let _ = sock.send_to(SCAN_PROBE, target);
+                idx += 1;
+            }
+            next_send = Instant::now() + Duration::from_millis(150);
+        }
+        let Ok((n, from)) = sock.recv_from(&mut buf) else {
+            continue;
+        };
+        if let Some(a) = parse_answer(&buf[..n]) {
+            found.insert(from, a);
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// 广播查询（同网段 + 回环），返回所有应答
+pub fn query(code: &str, budget: Duration) -> Vec<(SocketAddr, Answer)> {    let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)) else {
         return Vec::new();
     };
     let lan_port = port();

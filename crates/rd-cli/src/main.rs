@@ -266,6 +266,44 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "scan" => {
+            // 扫描本网段（#14）：逐主机发「谁在线」，只扫自己的 /24
+            let base = match std::env::args().nth(2) {
+                Some(s) => match s.parse::<std::net::Ipv4Addr>() {
+                    Ok(ip) => ip,
+                    Err(_) => {
+                        eprintln!("用法: rd scan [本网段地址，如 192.168.1.10]");
+                        return std::process::ExitCode::from(1);
+                    }
+                },
+                None => match rd_net::netdiag::local_v4() {
+                    Some(ip) => ip,
+                    None => {
+                        eprintln!("取不到本机 IPv4，请手动指定网段地址");
+                        return std::process::ExitCode::from(1);
+                    }
+                },
+            };
+            println!("扫描 {} 的 /24（{} 个地址，约 2 秒）", base, 254);
+            let found = rd_net::lan::scan(base, rd_net::lan::port(), std::time::Duration::from_secs(2));
+            if found.is_empty() {
+                println!("（没有发现设备；对端需要 rd send --listen 且允许被控）");
+            } else {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut list = rd_core::devices::DeviceList::load();
+                for (from, ans) in &found {
+                    println!("  {}  {}  {}", ans.code, from, ans.fingerprint);
+                    let addr = std::net::SocketAddr::new(from.ip(), ans.port);
+                    list.touch(&ans.code, &addr.to_string(), "扫描发现", now);
+                }
+                let _ = list.save();
+                println!("已写入设备列表，可直接 rd connect <识别码>");
+            }
+            std::process::ExitCode::SUCCESS
+        }
         "invite" => {
             let port = std::env::args()
                 .nth(2)
