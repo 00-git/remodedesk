@@ -633,6 +633,25 @@ fn main() -> std::process::ExitCode {
                 }
             }
         }
+        "hwdec-probe" => {
+            for line in rd_win::hwdec::probe_decoders() {
+                println!("{line}");
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        "hwdec-check" => {
+            // 硬解自检（#6）：能不能建起 D3D11 设备 + H.264 解码 MFT
+            match rd_win::hwdec::self_check() {
+                Ok(msg) => {
+                    println!("{msg}");
+                    std::process::ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("硬解不可用: {e}（会回退 openh264 软解）");
+                    std::process::ExitCode::from(1)
+                }
+            }
+        }
         "dht" => {
             // 公共 DHT 自检（#11）：看路由节点能不能连上
             let seeds = rd_net::dht::public_seeds();
