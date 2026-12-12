@@ -16,25 +16,38 @@ fn main() -> std::process::ExitCode {
 
     // 没有子命令 = 双击启动，直接进界面。用户不该为了开窗口先学命令行。
     if std::env::args().count() <= 1 {
-        let id = rd_core::identity::Identity::load_or_create()
-            .map(|i| i.device_id())
-            .unwrap_or_else(|_| "未知".to_string());
+        // 用 CLI 的 DPAPI 身份存储，别绕开它（否则界面显示「未知」而命令行正常）
+        let id = match identity_store::load_or_create() {
+            Ok(i) => i.device_id(),
+            Err(e) => {
+                eprintln!("读取身份失败: {e}");
+                "未知".to_string()
+            }
+        };
         let list = rd_core::devices::DeviceList::load();
-        let rows: Vec<String> = list
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // 在线状态：最近 5 分钟连过就算在线（心跳接上之前先用这个近似）
+        let devices: Vec<rd_ui::DeviceItem> = list
             .recent()
             .iter()
-            .map(|e| {
-                if e.name.is_empty() || e.name == "未命名设备" {
-                    format!("{}   {}", e.id, e.addr)
+            .map(|e| rd_ui::DeviceItem {
+                id: e.id.clone(),
+                addr: e.addr.clone(),
+                name: if e.name.is_empty() || e.name == "未命名设备" {
+                    e.id.clone()
                 } else {
-                    format!("{}   {}   {}", e.id, e.addr, e.name)
-                }
+                    e.name.clone()
+                },
+                online: now.saturating_sub(e.last_seen) < 300,
             })
             .collect();
         let exe = std::env::current_exe().unwrap_or_else(|_| "rd".into());
         let exe2 = exe.clone();
         let cb = rd_ui::UiCallbacks {
-            on_connect: Box::new(move |addr: String, code: String| {
+            on_connect_device: Box::new(move |addr: String, code: String| {
                 let mut args = vec![
                     "play".to_string(),
                     "0".to_string(),
@@ -70,9 +83,31 @@ fn main() -> std::process::ExitCode {
                 }
                 let _ = std::process::Command::new(&exe).args(&args).spawn();
             }),
-            on_device_picked: Box::new(|_i: usize| {}),
+            // 自绘标题栏：窗口控制都落到本进程的顶层窗口上
+            on_minimize: Box::new(|| {
+                if let Some(hwnd) = rd_win::gui::find_own_window() {
+                    rd_win::gui::minimize_window(hwnd);
+                }
+            }),
+            on_maximize: Box::new(|| {
+                if let Some(hwnd) = rd_win::gui::find_own_window() {
+                    rd_win::gui::toggle_maximize(hwnd);
+                }
+            }),
+            on_close: Box::new(|| {
+                if let Some(hwnd) = rd_win::gui::find_own_window() {
+                    rd_win::gui::close_window(hwnd);
+                }
+                std::process::exit(0);
+            }),
+            on_drag: Box::new(|| {
+                if let Some(hwnd) = rd_win::gui::find_own_window() {
+                    rd_win::gui::drag_window(hwnd);
+                }
+            }),
+            on_toolbar: Box::new(|_label: String| {}),
         };
-        return match rd_ui::run(id, rows, cb) {
+        return match rd_ui::run(id, devices, cb) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("界面启动失败: {e}");

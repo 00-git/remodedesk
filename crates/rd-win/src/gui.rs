@@ -10,6 +10,7 @@
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 找到本进程的顶层窗口句柄（Slint 的界面窗口），喂给 `rd play --parent`（#30）。
@@ -56,6 +57,45 @@ struct Ctx {
 static mut CTX: Option<Ctx> = None;
 /// 视频子窗口句柄（传给 `rd play --parent`）
 static mut VIDEO_HWND: isize = 0;
+
+/// 最小化本进程的界面窗口（自绘标题栏用）
+pub fn minimize_window(hwnd_raw: isize) {
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
+}
+
+/// 最大化 / 还原
+pub fn toggle_maximize(hwnd_raw: isize) {
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    unsafe {
+        let maximized = IsZoomed(hwnd).as_bool();
+        let _ = ShowWindow(hwnd, if maximized { SW_RESTORE } else { SW_MAXIMIZE });
+    }
+}
+
+/// 关窗
+pub fn close_window(hwnd_raw: isize) {
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// 按住自绘标题栏拖动窗口：把这一下伪装成系统标题栏的拖动
+pub fn drag_window(hwnd_raw: isize) {
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    unsafe {
+        let _ = ReleaseCapture();
+        let _ = SendMessageW(
+            hwnd,
+            WM_NCLBUTTONDOWN,
+            Some(WPARAM(HTCAPTION as usize)),
+            Some(LPARAM(0)),
+        );
+    }
+}
 
 /// 打开主窗口，阻塞到用户关闭。
 pub fn run(device_id: String) -> Result<()> {

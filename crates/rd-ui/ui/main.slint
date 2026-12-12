@@ -1,151 +1,425 @@
 import { Button } from "std-widgets.slint";
 
-// 主界面（先求能编译运行，再逐步润色）
+// 主界面（#32）：照 UU 远程的结构来 —— 顶栏 + 左侧设备栏 + 右侧设备详情。
 //
-// 视频不画在这里：D3D11 播放器是原生子窗口，之后会覆盖在底部那块矩形上。
+// 视频不画在这里：D3D11 播放器是原生子窗口，由 rd play --parent 嵌进本窗口。
+
+export struct DeviceRow {
+    id: string,
+    addr: string,
+    name: string,
+    online: bool,
+    subtitle: string,
+}
 
 export component AppWindow inherits Window {
     in property <string> my-id;
-    in property <[string]> device-rows;
-    in-out property <string> address;
+    in property <[DeviceRow]> devices;
+    in-out property <int> selected;
     in-out property <string> code;
     in-out property <string> status;
+    in-out property <bool> devices-expanded: true;
+    in-out property <bool> assist-expanded: false;
 
-    callback connect-clicked(string, string);
-    callback host-clicked(string);
-    callback device-picked(int);
+    // 窗口控制（自绘标题栏后没有系统按钮了）
+    callback minimize();
+    callback maximize();
+    callback close();
+    callback drag-requested();
+    // 业务动作
+    callback device-selected(int);
+    callback assist-start();
+    callback open-desktop(string);
+    callback toolbar(string);
+    callback quick-add();
 
     title: "remodedesk";
-    width: 880px;
-    height: 620px;
+    no-frame: true;
+    width: 650px;
+    height: 630px;
     background: #ffffff;
 
+    property <color> accent: #2d7ff9;
+    property <color> text-main: #1d2330;
+    property <color> text-sub: #8a94a6;
+    property <color> line: #eceff3;
+    property <color> rail-bg: #f7f8fa;
+    property <color> online: #2ec27e;
+    property <color> offline: #c3cad6;
+
+    out property <DeviceRow> selected-device: root.devices.length > 0 && root.selected >= 0 && root.selected < root.devices.length
+        ? root.devices[root.selected]
+        : { id: "", addr: "", name: "未选择设备", online: false, subtitle: "" };
+
     VerticalLayout {
-        padding: 16px;
-        spacing: 12px;
+        spacing: 0px;
 
-        // 顶部：本机识别码 + 等待连接
-        HorizontalLayout {
-            spacing: 8px;
-            Text {
-                text: "本机识别码";
-                font-size: 13px;
-                color: #6b7688;
-                vertical-alignment: center;
-            }
-            Text {
-                text: root.my-id;
-                font-size: 15px;
-                font-weight: 700;
-                color: #1d2330;
-                vertical-alignment: center;
-            }
-            Rectangle { horizontal-stretch: 1; }
-            Button {
-                text: "等待连接（被控端）";
-                clicked => { root.host-clicked(root.code); }
-            }
-        }
-
-        // 设备列表
-        Text {
-            text: "最近连接的设备（点一下填地址）";
-            font-size: 13px;
-            color: #6b7688;
-        }
+        // ---------------- 顶栏 44px ----------------
         Rectangle {
-            height: 120px;
-            border-radius: 10px;
-            background: #f7f9fc;
+            height: 44px;
+            background: #ffffff;
             border-width: 1px;
-            border-color: #e5eaf2;
+            border-color: root.line;
 
-            VerticalLayout {
-                padding: 8px;
-                spacing: 4px;
-                for row[i] in device-rows : Text {
-                    text: row;
-                    font-size: 14px;
-                    color: #1d2330;
-                    height: 24px;
+            HorizontalLayout {
+                padding-left: 16px;
+                spacing: 10px;
+
+                // 拖动区域：按住顶栏空白处移动窗口
+                TouchArea {
+                    clicked => { root.drag-requested(); }
+                }
+
+                Rectangle {
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 6px;
+                    background: root.accent;
+                    Text {
+                        text: "R";
+                        color: #ffffff;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Text {
+                    text: "remodedesk";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: root.text-main;
                     vertical-alignment: center;
-                    TouchArea {
-                        clicked => { root.device-picked(i); }
+                }
+                Text {
+                    text: root.my-id;
+                    font-size: 12px;
+                    color: root.text-sub;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                Rectangle {
+                    width: 44px;
+                    height: 44px;
+                    background: touch-min.has-hover ? #f2f4f8 : transparent;
+                    Text {
+                        text: "−";
+                        font-size: 15px;
+                        color: root.text-sub;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    touch-min := TouchArea { clicked => { root.minimize(); } }
+                }
+                Rectangle {
+                    width: 44px;
+                    height: 44px;
+                    background: touch-max.has-hover ? #f2f4f8 : transparent;
+                    Text {
+                        text: "□";
+                        font-size: 12px;
+                        color: root.text-sub;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    touch-max := TouchArea { clicked => { root.maximize(); } }
+                }
+                Rectangle {
+                    width: 44px;
+                    height: 44px;
+                    background: touch-close.has-hover ? #e81123 : transparent;
+                    Text {
+                        text: "✕";
+                        font-size: 12px;
+                        color: touch-close.has-hover ? #ffffff : root.text-sub;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    touch-close := TouchArea { clicked => { root.close(); } }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 0px;
+            vertical-stretch: 1;
+
+            // ---------------- 左栏 160px ----------------
+            Rectangle {
+                width: 160px;
+                background: root.rail-bg;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    padding-top: 8px;
+
+                    // 我的设备（可折叠）
+                    Rectangle {
+                        height: 32px;
+                        background: touch-mine.has-hover ? #eef1f6 : transparent;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            spacing: 6px;
+                            Text {
+                                text: root.devices-expanded ? "▾ 我的设备" : "▸ 我的设备";
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: root.text-main;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        touch-mine := TouchArea {
+                            clicked => { root.devices-expanded = !root.devices-expanded; }
+                        }
+                    }
+
+                    if root.devices-expanded : VerticalLayout {
+                        spacing: 0px;
+                        for d[i] in root.devices : Rectangle {
+                            height: 28px;
+                            background: i == root.selected ? #e8f0fe : (touch-dev.has-hover ? #eef1f6 : transparent);
+                            HorizontalLayout {
+                                padding-left: 16px;
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 4px;
+                                    background: d.online ? root.online : root.offline;
+                                }
+                                Text {
+                                    text: d.name;
+                                    font-size: 13px;
+                                    color: i == root.selected ? root.accent : root.text-main;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            touch-dev := TouchArea {
+                                clicked => {
+                                    root.selected = i;
+                                    root.device-selected(i);
+                                }
+                            }
+                        }
+                        if root.devices.length == 0 : Text {
+                            text: "还没有连接过的设备";
+                            font-size: 12px;
+                            color: root.text-sub;
+                            height: 28px;
+                            vertical-alignment: center;
+                            padding-left: 16px;
+                        }
+                    }
+
+                    // 远程协助
+                    Rectangle {
+                        height: 32px;
+                        background: touch-assist.has-hover ? #eef1f6 : transparent;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            Text {
+                                text: root.assist-expanded ? "▾ 远程协助" : "▸ 远程协助";
+                                font-size: 13px;
+                                color: root.text-main;
+                                vertical-alignment: center;
+                            }
+                        }
+                        touch-assist := TouchArea {
+                            clicked => { root.assist-expanded = !root.assist-expanded; }
+                        }
+                    }
+                    if root.assist-expanded : VerticalLayout {
+                        spacing: 0px;
+                        Rectangle {
+                            height: 28px;
+                            background: touch-start.has-hover ? #eef1f6 : transparent;
+                            Text {
+                                text: "开始协助";
+                                font-size: 13px;
+                                color: root.text-main;
+                                vertical-alignment: center;
+                                padding-left: 32px;
+                            }
+                            touch-start := TouchArea { clicked => { root.assist-start(); } }
+                        }
+                        Text {
+                            text: "临时密码";
+                            font-size: 12px;
+                            color: root.text-sub;
+                            padding-left: 32px;
+                            height: 22px;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            height: 30px;
+                            width: 112px;
+                            border-radius: 6px;
+                            background: #ffffff;
+                            border-width: 1px;
+                            border-color: #dbe3ee;
+                            TextInput {
+                                text <=> root.code;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    // 底部设置
+                    Rectangle {
+                        height: 36px;
+                        background: touch-settings.has-hover ? #eef1f6 : transparent;
+                        Text {
+                            text: "⚙  设置";
+                            font-size: 13px;
+                            color: root.text-main;
+                            vertical-alignment: center;
+                            padding-left: 16px;
+                        }
+                        touch-settings := TouchArea { clicked => { root.toolbar("设置"); } }
                     }
                 }
             }
-        }
 
-        // 连接表单
-        HorizontalLayout {
-            spacing: 8px;
-            Text {
-                text: "对方地址";
-                font-size: 13px;
-                color: #6b7688;
-                vertical-alignment: center;
-            }
+            // ---------------- 内容区 ----------------
             Rectangle {
-                horizontal-stretch: 2;
-                height: 34px;
-                border-radius: 8px;
-                background: #f7f9fc;
-                border-width: 1px;
-                border-color: #dbe3ee;
-                TextInput {
-                    text <=> root.address;
-                    font-size: 14px;
-                    vertical-alignment: center;
-                    padding-left: 8px;
+                background: #ffffff;
+                horizontal-stretch: 1;
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            height: 22px;
+                            width: 48px;
+                            border-radius: 11px;
+                            background: root.selected-device.online ? #e6f7ef : #f2f4f8;
+                            Text {
+                                text: root.selected-device.online ? "在线" : "离线";
+                                font-size: 12px;
+                                color: root.selected-device.online ? #1a7f4b : root.text-sub;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Text {
+                            text: root.selected-device.name;
+                            font-size: 20px;
+                            font-weight: 700;
+                            color: root.text-main;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text {
+                            text: root.selected-device.addr;
+                            font-size: 12px;
+                            color: root.text-sub;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // 桌面缩略图（占位；真实画面由子窗口覆盖）
+                    Rectangle {
+                        height: 220px;
+                        border-radius: 10px;
+                        background: #f2f5fa;
+                        border-width: 1px;
+                        border-color: root.line;
+
+                        Text {
+                            text: "🖥";
+                            font-size: 44px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            opacity: 0.5;
+                        }
+
+                        // 悬停蒙层「进入桌面 →」
+                        if hover-desktop.has-hover : Rectangle {
+                            background: #2d7ff9cc;
+                            border-radius: 10px;
+                            Text {
+                                text: "进入桌面 →";
+                                color: #ffffff;
+                                font-size: 15px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        hover-desktop := TouchArea {
+                            clicked => { root.open-desktop(root.selected-device.addr); }
+                        }
+                    }
+
+                    // 工具条
+                    HorizontalLayout {
+                        spacing: 8px;
+                        for label in ["文件传输", "观看模式", "终端", "端口映射", "⋯"] : Rectangle {
+                            height: 34px;
+                            width: 82px;
+                            border-radius: 17px;
+                            background: tool.has-hover ? #e8f0fe : #f7f9fc;
+                            border-width: 1px;
+                            border-color: root.line;
+                            Text {
+                                text: label;
+                                font-size: 13px;
+                                color: tool.has-hover ? root.accent : root.text-main;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            tool := TouchArea { clicked => { root.toolbar(label); } }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+
+                    Text {
+                        text: "快速启动";
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: root.text-main;
+                    }
+
+                    Rectangle {
+                        height: 72px;
+                        width: 96px;
+                        border-radius: 8px;
+                        background: transparent;
+                        border-width: 1px;
+                        border-color: root.line;
+                        Text {
+                            text: "+ 添加";
+                            font-size: 13px;
+                            color: root.text-sub;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea { clicked => { root.quick-add(); } }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    Text {
+                        text: root.status;
+                        font-size: 12px;
+                        color: root.text-sub;
+                        height: 18px;
+                        vertical-alignment: center;
+                    }
                 }
             }
-            Text {
-                text: "配对码";
-                font-size: 13px;
-                color: #6b7688;
-                vertical-alignment: center;
-            }
-            Rectangle {
-                width: 110px;
-                height: 34px;
-                border-radius: 8px;
-                background: #f7f9fc;
-                border-width: 1px;
-                border-color: #dbe3ee;
-                TextInput {
-                    text <=> root.code;
-                    font-size: 14px;
-                    vertical-alignment: center;
-                    padding-left: 8px;
-                }
-            }
-            Button {
-                text: "连接对方";
-                clicked => { root.connect-clicked(root.address, root.code); }
-            }
-        }
-
-        // 视频区（原生播放器覆盖在这里）
-        Rectangle {
-            vertical-stretch: 1;
-            border-radius: 10px;
-            background: #0d1117;
-
-            Text {
-                text: "连接后这里显示对方画面";
-                color: #4a5568;
-                font-size: 13px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-
-        // 状态栏
-        Text {
-            text: root.status;
-            font-size: 12px;
-            color: #6b7688;
-            height: 18px;
         }
     }
 }
