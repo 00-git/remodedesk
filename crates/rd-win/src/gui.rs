@@ -12,6 +12,31 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// 找到本进程的顶层窗口句柄（Slint 的界面窗口），喂给 `rd play --parent`（#30）。
+///
+/// 用枚举而不是问 GUI 框架要：Slint 的 `WindowHandle` 不直接给 Win32 句柄，
+/// 而这里要的只是"本进程那个可见的、有标题的顶层窗口"。
+pub fn find_own_window() -> Option<isize> {
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let found = &mut *(lparam.0 as *mut Option<HWND>);
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() && IsWindowVisible(hwnd).as_bool() {
+            let mut buf = [0u16; 256];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            if n > 0 && found.is_none() {
+                *found = Some(hwnd);
+            }
+        }
+        windows::core::BOOL(1)
+    }
+    let mut found: Option<HWND> = None;
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut found as *mut _ as isize));
+    }
+    found.map(|h| h.0 as isize)
+}
+
 const ID_ADDR: usize = 1001;
 const ID_CODE: usize = 1002;
 const ID_BTN_CONNECT: usize = 1003;

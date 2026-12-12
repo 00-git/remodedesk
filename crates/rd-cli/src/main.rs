@@ -47,6 +47,11 @@ fn main() -> std::process::ExitCode {
                     args.push("--code".to_string());
                     args.push(code);
                 }
+                // 视频嵌进界面窗口（#30 阶段 0）：找不到就退回独立窗口
+                if let Some(hwnd) = rd_win::gui::find_own_window() {
+                    args.push("--parent".to_string());
+                    args.push(hwnd.to_string());
+                }
                 let _ = std::process::Command::new(&exe).args(&args).spawn();
             }),
             on_host: Box::new(move |code: String| {
