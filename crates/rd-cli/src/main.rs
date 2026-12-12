@@ -14,6 +14,68 @@ use rd_win::WindowsCapturer;
 fn main() -> std::process::ExitCode {
     let arg = std::env::args().nth(1).unwrap_or_else(|| "probe".to_string());
 
+    // 没有子命令 = 双击启动，直接进界面。用户不该为了开窗口先学命令行。
+    if std::env::args().count() <= 1 {
+        let id = rd_core::identity::Identity::load_or_create()
+            .map(|i| i.device_id())
+            .unwrap_or_else(|_| "未知".to_string());
+        let list = rd_core::devices::DeviceList::load();
+        let rows: Vec<String> = list
+            .recent()
+            .iter()
+            .map(|e| {
+                if e.name.is_empty() || e.name == "未命名设备" {
+                    format!("{}   {}", e.id, e.addr)
+                } else {
+                    format!("{}   {}   {}", e.id, e.addr, e.name)
+                }
+            })
+            .collect();
+        let exe = std::env::current_exe().unwrap_or_else(|_| "rd".into());
+        let exe2 = exe.clone();
+        let cb = rd_ui::UiCallbacks {
+            on_connect: Box::new(move |addr: String, code: String| {
+                let mut args = vec![
+                    "play".to_string(),
+                    "0".to_string(),
+                    "--secure".to_string(),
+                    "--audio".to_string(),
+                    "--connect".to_string(),
+                    addr,
+                ];
+                if !code.trim().is_empty() {
+                    args.push("--code".to_string());
+                    args.push(code);
+                }
+                let _ = std::process::Command::new(&exe).args(&args).spawn();
+            }),
+            on_host: Box::new(move |code: String| {
+                let exe = exe2.clone();
+                let mut args = vec![
+                    "send".to_string(),
+                    "0.0.0.0:0".to_string(),
+                    "--listen".to_string(),
+                    "9000".to_string(),
+                    "--secure".to_string(),
+                    "--audio".to_string(),
+                ];
+                if !code.trim().is_empty() {
+                    args.push("--code".to_string());
+                    args.push(code);
+                }
+                let _ = std::process::Command::new(&exe).args(&args).spawn();
+            }),
+            on_device_picked: Box::new(|_i: usize| {}),
+        };
+        return match rd_ui::run(id, rows, cb) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("界面启动失败: {e}");
+                std::process::ExitCode::from(1)
+            }
+        };
+    }
+
     // UAC 提权实例：只回答"我是不是管理员"，不碰任何业务文件（#40）
     if arg == "--elevate-confirm-admin" {
         let nonce = std::env::args().nth(2).unwrap_or_default();

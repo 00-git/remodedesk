@@ -15,3 +15,4 @@ png = "0.18.1"
 rd-core = { path = "../rd-core" }
 rd-net = { path = "../rd-net" }
 rd-win = { path = "../rd-win" }
+rd-ui = { path = "../rd-ui" }
