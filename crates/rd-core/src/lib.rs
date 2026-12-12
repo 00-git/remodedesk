@@ -6,6 +6,7 @@ pub mod codec;
 pub mod access;
 pub mod security;
 pub mod group;
+pub mod announce;
 pub mod portable;
 pub mod trust;
 pub mod handshake;

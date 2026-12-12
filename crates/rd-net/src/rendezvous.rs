@@ -55,6 +55,8 @@ pub enum Source {
     Mdns,
     /// 自托管信令（#17）
     Signaling,
+    /// 公共 DHT 公告（#11）
+    Dht,
     /// MQTT 公告
     Mqtt,
     /// 局域网广播
@@ -68,6 +70,7 @@ impl Source {
         match self {
             Source::Mdns => "mDNS",
             Source::Signaling => "自建信令",
+            Source::Dht => "DHT 公告",
             Source::Mqtt => "MQTT 公告",
             Source::Lan => "局域网广播",
             Source::Remembered => "记忆地址",
@@ -130,6 +133,21 @@ pub fn resolve_verbose(
                 return Ok(Resolved {
                     addrs: vec![addr],
                     source: Source::Signaling,
+                });
+            }
+        }
+    }
+
+    // 第④级：公共 DHT 公告（#11）。慢（几秒），所以排在信令之后。
+    // 设 RD_NO_DHT=1 可关掉，适合只想走局域网/自建信令的人。
+    if std::env::var(crate::dht::DISABLE_ENV).is_err() {
+        let budget = timeout.min(Duration::from_secs(3));
+        if let Ok(text) = crate::dht::query_within(&code.digits(), &crate::dht::public_seeds(), 900, budget)
+        {
+            if let Ok(addr) = text.trim().parse::<SocketAddr>() {
+                return Ok(Resolved {
+                    addrs: vec![addr],
+                    source: Source::Dht,
                 });
             }
         }

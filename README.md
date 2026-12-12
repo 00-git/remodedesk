@@ -157,6 +157,13 @@ B: rd send 223.y.y.y:PORT
 `rd announce <地址:端口>` 登记，控制端 `rd connect <九位码>` 即可解析；不设这个环境变量
 则完全不走信令。部署方式见 [deploy/signaling/README.md](deploy/signaling/README.md)。
 
+**经由公共 DHT 公告。** 没有服务器、也不想自己跑一个时，公告可以写进公共 BitTorrent DHT：
+只放一个加密后的「地址:端口」（九位码派生的密钥加密），DHT 节点只看得到哈希与密文。
+公告每 5 分钟刷新（`rd announce <地址:端口> --watch`），下线后条目自然过期。
+解析比局域网慢（几秒），所以在解析顺序里排在自建信令之后；网络拦了 UDP 6881 时
+用 `RD_NO_DHT=1` 直接关掉，`rd dht` 可以先探一下通不通。检索遵循公共资源的礼貌性约束：
+不跑节点、不遍历别人的数据、查找失败就停。
+
 **经由既有虚拟网络。** 若两端已通过 Tailscale、ZeroTier 或 WireGuard 组成虚拟网络，按局域网方式连接即可，
 程序不感知底层网络形态。
 
@@ -176,6 +183,7 @@ B: rd send 223.y.y.y:PORT
 | `rd punch <端口> [对端地址]` | NAT 打洞 |
 | `rd netdiag [--json]` | 网络诊断：公网映射 / NAT 类型 / CGNAT / IPv6 |
 | `rd signaling` | 自建信令自检：列出配置的地址并逐个探活 |
+| `rd dht` | 公共 DHT 自检：探引导节点与候选节点数 |
 | `rd announce <地址:端口>` | 把「识别码 → 地址」登记到信令或 MQTT |
 | `rd resolve <识别码>` | 从信令或 MQTT 查一次地址 |
 | `rd crypto` | 握手与加密自检 |

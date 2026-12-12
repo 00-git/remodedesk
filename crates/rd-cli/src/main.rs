@@ -277,16 +277,20 @@ fn main() -> std::process::ExitCode {
                 eprintln!("识别码必须是九位");
                 return std::process::ExitCode::from(1);
             }
-            match rd_net::signaling::enabled() {
-                true => {
-                    if let Ok(addr) =
-                        rd_net::signaling::lookup(&digits, std::time::Duration::from_millis(1500))
-                    {
-                        println!("{addr}");
-                        return std::process::ExitCode::SUCCESS;
-                    }
+            if rd_net::signaling::enabled() {
+                if let Ok(addr) =
+                    rd_net::signaling::lookup(&digits, std::time::Duration::from_millis(1500))
+                {
+                    println!("{addr}");
+                    return std::process::ExitCode::SUCCESS;
                 }
-                false => {}
+            }
+            if std::env::var(rd_net::dht::DISABLE_ENV).is_err() {
+                eprintln!("信令里没有，正在查公共 DHT（可能要几秒）…");
+                if let Ok(addr) = rd_net::dht::query(&digits, 900) {
+                    println!("{addr}");
+                    return std::process::ExitCode::SUCCESS;
+                }
             }
             match rd_net::mqtt::resolve(&digits, std::time::Duration::from_secs(8)) {
                 Ok(addr) => println!("{addr}"),
@@ -339,14 +343,37 @@ fn main() -> std::process::ExitCode {
                             Err(e) => eprintln!("MQTT 公告失败: {e}"),
                         }
                     }
+                    if std::env::var(rd_net::dht::DISABLE_ENV).is_err() {
+                        match rd_net::dht::announce(&code, &addr) {
+                            Ok(n) => {
+                                println!("已公告到 DHT：{code} → {addr}（写入 {n} 个节点）");
+                                any = true;
+                            }
+                            Err(e) => eprintln!("DHT 公告失败: {e}"),
+                        }
+                    }
                     if !any {
                         eprintln!(
                             "没有可用的公告通道：设置 {} 指向你的信令服务，\
-                             或设置 {} 用 MQTT",
+                             或设置 {} 用 MQTT（DHT 未响应时也可用 {} 关掉它）",
                             rd_net::signaling::URLS_ENV,
-                            rd_net::mqtt::BROKER_ENV
+                            rd_net::mqtt::BROKER_ENV,
+                            rd_net::dht::DISABLE_ENV
                         );
                         return std::process::ExitCode::from(1);
+                    }
+                    // 5 分钟刷新一次，设备下线后条目自然过期（#11 的礼貌性约束）
+                    if std::env::args().any(|a| a == "--watch") {
+                        println!("--watch：每 5 分钟重新公告一次，Ctrl+C 结束");
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_secs(300));
+                            if rd_net::signaling::enabled() {
+                                let _ = rd_net::signaling::announce(&code, &addr);
+                            }
+                            if std::env::var(rd_net::dht::DISABLE_ENV).is_err() {
+                                let _ = rd_net::dht::announce(&code, &addr);
+                            }
+                        }
                     }
                 }
                 Err(e) => {
@@ -354,6 +381,35 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::from(1);
                 }
             }
+            std::process::ExitCode::SUCCESS
+        }
+        "dht" => {
+            // 公共 DHT 自检（#11）：看路由节点能不能连上
+            let seeds = rd_net::dht::public_seeds();
+            if seeds.is_empty() {
+                eprintln!("路由节点域名解析失败（检查 DNS / 网络）");
+                return std::process::ExitCode::from(1);
+            }
+            println!(
+                "引导节点：{}",
+                seeds
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join("、")
+            );
+            let answered = rd_net::dht::probe(&seeds, std::time::Duration::from_secs(2));
+            println!("路由应答：{answered}/{}", seeds.len());
+            if answered == 0 {
+                println!("没有任何路由应答：这个网络大概拦了 UDP 6881，DHT 解析不可用");
+                return std::process::ExitCode::from(1);
+            }
+            let nodes = rd_net::dht::lookup(
+                rd_core::announce::target_id("000000000"),
+                &seeds,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            );
+            println!("找到 {} 个候选节点，公共 DHT 可用", nodes.len());
             std::process::ExitCode::SUCCESS
         }
         "signaling" => {

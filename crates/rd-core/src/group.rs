@@ -17,6 +17,10 @@ impl GroupKey {
         Ok(Self(k))
     }
 
+    pub fn from_bytes(k: [u8; 32]) -> Self {
+        Self(k)
+    }
+
     pub fn from_hex(s: &str) -> Result<Self, String> {
         let s = s.trim();
         if s.len() != 64 {

@@ -21,6 +21,7 @@ pub mod lan;
 pub mod mdns;
 pub mod groupsync;
 pub mod mqtt;
+pub mod dht;
 pub mod signaling;
 pub mod candidate;
 pub mod rendezvous;
