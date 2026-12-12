@@ -193,6 +193,10 @@ fn main() -> std::process::ExitCode {
             println!("把你的公网地址发给对方：");
             println!("  {public}");
             println!("（同局域网时也可以用内网地址 {local}）");
+            if let Some(warn) = punch::nat_precheck(&sock, public) {
+                println!();
+                println!("警告：{warn}");
+            }
             println!();
             let candidates = if peer_arg.is_empty() {
                 println!("粘贴对方的公网地址（ip:port），回车开始：");

@@ -11,6 +11,28 @@ use std::time::{Duration, Instant};
 
 const PROBE: &[u8] = b"RDPNCH";
 
+/// 打洞前预警：用第二个 STUN 服务器复核映射，端口变了就是对称型 NAT（#16）
+pub fn nat_precheck(sock: &UdpSocket, public: SocketAddr) -> Option<String> {
+    for server in rd_net::stun::DEFAULT_SERVERS {
+        let Ok(second) = rd_net::stun::query_on(sock, server) else {
+            continue;
+        };
+        if second == public {
+            continue;
+        }
+        if second.port() != public.port() {
+            return Some(format!(
+                "对称型 NAT：{server} 看到的端口是 {}，本机公网映射是 {}。\
+                 陌生人之间打洞大概率失败，建议同局域网、开 IPv6 或用 Tailscale/ZeroTier 组网",
+                second.port(),
+                public
+            ));
+        }
+        return None;
+    }
+    None
+}
+
 pub struct PunchResult {
     /// 打洞成功后，对端在**本机看来**的地址（用它发流）
     pub peer: SocketAddr,
