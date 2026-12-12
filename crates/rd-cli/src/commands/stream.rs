@@ -59,7 +59,7 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
     //   --listen N  自己监听，等控制端连上来再推流（正常的被控端行为）
     let mut host_session: Option<std::sync::Arc<rd_core::handshake::Session>> = None;
     let mut net = if let Some(port) = arg_after("--listen").and_then(|s| s.parse::<u16>().ok()) {
-        let bound = rd_net::UdpSender::bind(port)?;
+        let mut bound = rd_net::UdpSender::bind(port)?;
         let id = crate::identity_store::load_or_create()?;
         let mut cfg = rd_core::access::AccessConfig::load();
         if cfg.temp_code.is_none() {
@@ -98,6 +98,19 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
         // 局域网发现：等握手的同时应答"谁在找这个识别码"，让控制端只输码就能连
         if rd_net::lan::spawn_responder(id.device_id_digits(), port, id.fingerprint()).is_some() {
             println!("局域网发现    UDP {}（同网段可只输识别码连接）", rd_net::lan::port());
+        }
+        // 打洞（可选）：先用同一个端口把 NAT 打开，再照常握手
+        if let Some(list) = arg_after("--punch") {
+            let cands = crate::punch::parse_candidates(&list);
+            if cands.is_empty() {
+                eprintln!("--punch 里没有可用地址");
+            } else {
+                println!("打洞           向 {} 个候选发包（15 秒）", cands.len());
+                match crate::punch::punch_io(&mut bound, &cands, std::time::Duration::from_secs(15)) {
+                    Ok(peer) => println!("打洞成功       {peer}"),
+                    Err(e) => eprintln!("打洞失败       {e}（继续等直连）"),
+                }
+            }
         }
         let (s, peer) = secure::host_handshake_on_sender(&bound, &id, &|dev_id, addr| {
             rd_win::gui::confirm_pairing(dev_id, addr)
@@ -347,6 +360,21 @@ pub fn play(port: u16, connect_hint: Option<std::net::SocketAddr>) -> Result<(),
         let peer = connect_hint
             .or_else(|| arg_after("--connect").and_then(|s| s.parse::<std::net::SocketAddr>().ok()));
         if let Some(peer) = peer {
+            let mut peer = peer;
+            // 打洞（可选）：先把 NAT 打开，再握手
+            if let Some(list) = arg_after("--punch") {
+                let cands = crate::punch::parse_candidates(&list);
+                if !cands.is_empty() {
+                    println!("打洞           向 {} 个候选发包（15 秒）", cands.len());
+                    match crate::punch::punch_io(&mut rx, &cands, std::time::Duration::from_secs(15)) {
+                        Ok(p) => {
+                            println!("打洞成功       {p}");
+                            peer = p;
+                        }
+                        Err(e) => eprintln!("打洞失败       {e}（继续用原地址）"),
+                    }
+                }
+            }
             println!("本机识别码    {}", id.device_id());
             println!("连接           {peer}");
             match secure::client_handshake_on_receiver(&mut rx, peer, &id, Some(code)) {

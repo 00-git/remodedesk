@@ -84,9 +84,93 @@ pub fn punch(
     Err("超时：没收到对方的探测包（可能双方都是对称型 NAT）".into())
 }
 
+/// 打洞用的收发通道（已绑定同一端口的 socket）
+pub trait PunchIo {
+    fn punch_send(&self, data: &[u8], to: SocketAddr);
+    fn punch_recv(&mut self, timeout_ms: u64) -> Option<(Vec<u8>, SocketAddr)>;
+}
+
+impl PunchIo for rd_net::UdpSender {
+    fn punch_send(&self, data: &[u8], to: SocketAddr) {
+        let _ = self.send_raw_to(data, to);
+    }
+    fn punch_recv(&mut self, timeout_ms: u64) -> Option<(Vec<u8>, SocketAddr)> {
+        self.recv_raw_from(timeout_ms)
+    }
+}
+
+impl PunchIo for rd_net::UdpReceiver {
+    fn punch_send(&self, data: &[u8], to: SocketAddr) {
+        let _ = self.send_raw_to(data, to);
+    }
+    fn punch_recv(&mut self, timeout_ms: u64) -> Option<(Vec<u8>, SocketAddr)> {
+        self.recv_raw(timeout_ms)
+    }
+}
+
+/// 在已绑定的 socket 上打洞：成功后可直接用它握手/推流，NAT 映射不会失效
+pub fn punch_io(
+    io: &mut dyn PunchIo,
+    peer_candidates: &[SocketAddr],
+    timeout: Duration,
+) -> Result<SocketAddr, String> {
+    if peer_candidates.is_empty() {
+        return Err("没有对端候选地址".into());
+    }
+    let deadline = Instant::now() + timeout;
+    let mut last_send = Instant::now() - Duration::from_secs(1);
+    while Instant::now() < deadline {
+        if last_send.elapsed() > Duration::from_millis(150) {
+            for p in peer_candidates {
+                io.punch_send(PROBE, *p);
+            }
+            last_send = Instant::now();
+        }
+        let Some((pkt, from)) = io.punch_recv(60) else {
+            continue;
+        };
+        if pkt.len() >= 4 && &pkt[..4] == b"RDPN" {
+            io.punch_send(b"RDPNOK", from);
+            return Ok(from);
+        }
+    }
+    Err("超时：没收到对方的探测包（可能双方都是对称型 NAT）".into())
+}
+
 /// 解析命令行里的候选地址，支持 "ip:port,ip:port"
 pub fn parse_candidates(s: &str) -> Vec<SocketAddr> {
     s.split(',')
         .filter_map(|x| x.trim().parse::<SocketAddr>().ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn punch_between_two_local_sockets() {
+        let mut a = rd_net::UdpReceiver::bind(0).unwrap();
+        let mut b = rd_net::UdpReceiver::bind(0).unwrap();
+        // 双栈 socket 的 local_addr 是 [::]，要换成回环地址才能打洞
+        let a_addr: SocketAddr = format!("127.0.0.1:{}", a.local_addr().unwrap().port())
+            .parse()
+            .unwrap();
+        let b_addr: SocketAddr = format!("127.0.0.1:{}", b.local_addr().unwrap().port())
+            .parse()
+            .unwrap();
+
+        let worker = std::thread::spawn(move || {
+            punch_io(&mut b, &[a_addr], Duration::from_secs(3))
+        });
+        let got = punch_io(&mut a, &[b_addr], Duration::from_secs(3));
+        assert_eq!(got.unwrap().port(), b_addr.port());
+        assert!(worker.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn empty_candidates_is_an_error() {
+        let mut a = rd_net::UdpReceiver::bind(0).unwrap();
+        assert!(punch_io(&mut a, &[], Duration::from_millis(50)).is_err());
+    }
 }

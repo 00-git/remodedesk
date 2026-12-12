@@ -372,6 +372,21 @@ pub const MTU_PROBE: &[u8] = b"RDMT";
 pub const MTU_ACK: &[u8] = b"RDMA";
 pub const PONG: &[u8] = b"RDPO";
 
+/// 双栈 socket 往 IPv4 地址发包时需要 v4-mapped 形式，否则 Windows 报 10047
+fn compat(sock: &UdpSocket, addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let is_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+            if is_v6 {
+                SocketAddr::new(std::net::IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
+            } else {
+                addr
+            }
+        }
+        _ => addr,
+    }
+}
+
 /// 绑定端口：优先双栈，失败退回 IPv4
 fn bind_dual(port: u16) -> io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
@@ -459,6 +474,11 @@ impl UdpSender {
         })
     }
 
+    /// 本机绑定地址（打洞/诊断用）
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.sock.local_addr()
+    }
+
     /// 握手完成后锁定对端地址（之后 send 就走这个地址）
     pub fn connect_to(&mut self, peer: SocketAddr) -> io::Result<()> {
         self.sock.connect(peer)?;
@@ -485,7 +505,7 @@ impl UdpSender {
 
     /// 握手阶段用：向指定地址原样发包（未连接状态）
     pub fn send_raw_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<()> {
-        self.sock.send_to(data, addr).map(|_| ())
+        self.sock.send_to(data, compat(&self.sock, addr)).map(|_| ())
     }
 
     pub fn connect(peer: SocketAddr) -> io::Result<Self> {
@@ -791,6 +811,11 @@ impl UdpReceiver {
         })
     }
 
+    /// 本机绑定地址（打洞/诊断用）
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.sock.local_addr()
+    }
+
     /// 握手完成后装上会话密钥：此后只接受加密包，发出的控制包也加密
     pub fn set_session(&mut self, s: std::sync::Arc<rd_core::handshake::Session>) {
         self.session = Some(s);
@@ -798,7 +823,7 @@ impl UdpReceiver {
 
     /// 握手阶段用：向指定地址原样发一个包（不加密）
     pub fn send_raw_to(&self, data: &[u8], peer: SocketAddr) -> io::Result<()> {
-        self.sock.send_to(data, peer).map(|_| ())
+        self.sock.send_to(data, compat(&self.sock, peer)).map(|_| ())
     }
 
     /// 握手阶段用：等一个包，返回 (数据, 对端地址)
@@ -827,7 +852,7 @@ impl UdpReceiver {
             let mut buf = Vec::with_capacity(6);
             buf.extend_from_slice(RATE);
             buf.extend_from_slice(&fps.to_le_bytes());
-            self.sock.send_to(&buf, p)?;
+            self.sock.send_to(&buf, compat(&self.sock, p))?;
         }
         Ok(())
     }
@@ -838,7 +863,7 @@ impl UdpReceiver {
             let mut buf = Vec::with_capacity(12);
             buf.extend_from_slice(PING);
             buf.extend_from_slice(&now_us().to_le_bytes());
-            self.sock.send_to(&buf, p)?;
+            self.sock.send_to(&buf, compat(&self.sock, p))?;
         }
         Ok(())
     }
@@ -846,7 +871,7 @@ impl UdpReceiver {
     /// 朝最近的发送端喊一嗓子：给我一个 IDR。
     pub fn request_keyframe(&self) -> io::Result<()> {
         if let Some(p) = self.last_peer {
-            self.sock.send_to(KEYFRAME_REQUEST, p)?;
+            self.sock.send_to(KEYFRAME_REQUEST, compat(&self.sock, p))?;
         }
         Ok(())
     }
@@ -854,7 +879,7 @@ impl UdpReceiver {
     /// 发一个输入事件给对端（走同一条控制通道）。
     pub fn send_input(&self, ev: &rd_core::input::InputEvent) -> io::Result<()> {
         if let Some(p) = self.last_peer {
-            self.sock.send_to(&ev.encode(), p)?;
+            self.sock.send_to(&ev.encode(), compat(&self.sock, p))?;
         }
         Ok(())
     }
