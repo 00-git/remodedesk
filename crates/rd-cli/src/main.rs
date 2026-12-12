@@ -266,6 +266,88 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "usb" => {
+            // 可携带身份（#13）：导出/导入加密后的身份种子
+            let sub = std::env::args().nth(2).unwrap_or_else(|| "status".into());
+            match sub.as_str() {
+                "export" => {
+                    let Some(path) = std::env::args().nth(3) else {
+                        eprintln!("用法: rd usb export <路径，如 E:\\remodedesk.id>");
+                        return std::process::ExitCode::from(1);
+                    };
+                    let id = match identity_store::load_or_create() {
+                        Ok(i) => i,
+                        Err(e) => {
+                            eprintln!("读取身份失败: {e}");
+                            return std::process::ExitCode::from(1);
+                        }
+                    };
+                    let Some(p1) = rd_win::console::read_password("U 盘密码（至少 6 位）: ") else {
+                        eprintln!("没有输入密码");
+                        return std::process::ExitCode::from(1);
+                    };
+                    let Some(p2) = rd_win::console::read_password("再输一次: ") else {
+                        eprintln!("没有输入密码");
+                        return std::process::ExitCode::from(1);
+                    };
+                    if p1 != p2 {
+                        eprintln!("两次输入不一致");
+                        return std::process::ExitCode::from(1);
+                    }
+                    match rd_core::portable::encode(&id.seed(), &p1)
+                        .and_then(|data| std::fs::write(&path, data).map_err(|e| e.to_string()))
+                    {
+                        Ok(()) => println!("已导出到 {path}（识别码 {}）", id.device_id()),
+                        Err(e) => {
+                            eprintln!("导出失败: {e}");
+                            return std::process::ExitCode::from(1);
+                        }
+                    }
+                }
+                "import" => {
+                    let Some(path) = std::env::args().nth(3) else {
+                        eprintln!("用法: rd usb import <路径>");
+                        return std::process::ExitCode::from(1);
+                    };
+                    let data = match std::fs::read(&path) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            eprintln!("读取失败: {e}");
+                            return std::process::ExitCode::from(1);
+                        }
+                    };
+                    let Some(p) = rd_win::console::read_password("U 盘密码: ") else {
+                        eprintln!("没有输入密码");
+                        return std::process::ExitCode::from(1);
+                    };
+                    let seed = match rd_core::portable::decode(&data, &p) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("导入失败: {e}");
+                            return std::process::ExitCode::from(1);
+                        }
+                    };
+                    let id = rd_core::identity::Identity::from_seed(&seed);
+                    let target = match rd_core::identity::identity_path() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("找不到身份目录: {e}");
+                            return std::process::ExitCode::from(1);
+                        }
+                    };
+                    if let Err(e) = identity_store::save(&id, &target) {
+                        eprintln!("写入身份失败: {e}");
+                        return std::process::ExitCode::from(1);
+                    }
+                    println!("已导入，识别码 {}（旧身份如需保留请先备份）", id.device_id());
+                }
+                other => {
+                    eprintln!("未知子命令: {other}（export / import）");
+                    return std::process::ExitCode::from(1);
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
         "group" => {
             use rd_core::group::GroupKey;
             let sub = std::env::args().nth(2).unwrap_or_else(|| "show".into());
