@@ -165,8 +165,12 @@ fn handshake(s: &mut TcpStream, client_id: &str) -> Result<(), String> {
 
 /// 发布一条 retained 公告
 pub fn announce(code: &str, addr: &str) -> Result<(), String> {
-    let broker = broker();
-    let mut s = open(&broker, Duration::from_secs(5))?;
+    announce_to(&broker(), code, addr)
+}
+
+/// 同 [`announce`]，但指定 broker（测试与多 broker 场景用）
+pub fn announce_to(broker: &str, code: &str, addr: &str) -> Result<(), String> {
+    let mut s = open(broker, Duration::from_secs(5))?;
     handshake(&mut s, &format!("rd-pub-{}", std::process::id()))?;
     let topic = format!("{TOPIC_PREFIX}{code}");
     s.write_all(&publish_packet(&topic, addr.as_bytes()))
@@ -179,8 +183,12 @@ pub fn announce(code: &str, addr: &str) -> Result<(), String> {
 
 /// 订阅并等待第一条公告，返回地址
 pub fn resolve(code: &str, timeout: Duration) -> Result<String, String> {
-    let broker = broker();
-    let mut s = open(&broker, timeout)?;
+    resolve_from(&broker(), code, timeout)
+}
+
+/// 同 [`resolve`]，但指定 broker
+pub fn resolve_from(broker: &str, code: &str, timeout: Duration) -> Result<String, String> {
+    let mut s = open(broker, timeout)?;
     handshake(&mut s, &format!("rd-sub-{}", std::process::id()))?;
     let topic = format!("{TOPIC_PREFIX}{code}");
     s.write_all(&subscribe_packet(&topic))
@@ -263,5 +271,81 @@ mod tests {
         assert_eq!(p[0], 0x82);
         let (_, body, _) = parse_packet(&p).unwrap();
         assert_eq!(&body[..2], &[0, 1]);
+    }
+
+    /// 够用的假 broker：CONNECT → CONNACK，SUBSCRIBE → SUBACK + 保留消息，PUBLISH → 存下来
+    fn spawn_stub_broker() -> (
+        SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let retained: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let store = Arc::clone(&retained);
+        let handle = std::thread::spawn(move || {
+            // 测试里只会有两个连接：发布一次、订阅一次
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
+                s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 512];
+                loop {
+                    if let Some((head, body, used)) = parse_packet(&buf) {
+                        let body = body.to_vec();
+                        buf.drain(..used);
+                        match head & 0xF0 {
+                            0x10 => {
+                                let _ = s.write_all(&[0x20, 0x02, 0x00, 0x00]);
+                            }
+                            0x80 => {
+                                let mut suback = vec![0x90, 0x03];
+                                suback.extend_from_slice(&body[..2.min(body.len())]);
+                                suback.push(0x00);
+                                let _ = s.write_all(&suback);
+                                if let Some((t, p)) = store.lock().unwrap().last() {
+                                    let _ = s.write_all(&publish_packet(t, p));
+                                }
+                            }
+                            0x30 => {
+                                if let Some((t, p)) = parse_publish(head, &body) {
+                                    store.lock().unwrap().push((t, p));
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    match s.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            }
+        });
+        (addr, retained, handle)
+    }
+
+    #[test]
+    fn announce_then_resolve_through_stub_broker() {
+        let (addr, retained, handle) = spawn_stub_broker();
+        let broker = addr.to_string();
+
+        announce_to(&broker, "123456782", "203.0.113.7:9000").unwrap();
+        let got = resolve_from(&broker, "123456782", Duration::from_secs(3)).unwrap();
+        assert_eq!(got, "203.0.113.7:9000");
+
+        handle.join().unwrap();
+        let seen = retained.lock().unwrap();
+        assert!(
+            seen.iter().any(|(t, p)| t == "remodedesk/123456782"
+                && p.as_slice() == b"203.0.113.7:9000"),
+            "公告必须发到 retained 主题上"
+        );
     }
 }
