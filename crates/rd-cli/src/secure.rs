@@ -3,7 +3,7 @@
 //! 控制端主动发起，被控端等待；握手成功后双方拿到同一套会话密钥，
 //! 之后的帧和控制包全部加密（见 rd-net 的 session 逻辑）。
 
-use rd_core::handshake::{ClientHandshake, HostHandshake, Session};
+use rd_core::handshake::{ClientHandshake, HostHandshake, Session, encode_fail};
 use rd_core::identity::Identity;
 use rd_core::trust::{Permission, TrustStore};
 use std::sync::Arc;
@@ -87,24 +87,28 @@ pub fn host_handshake(
             continue;
         }
         let (resp, outcome) = hh.on_auth(&auth_pkt);
-        rx.send_raw_to(&resp, from).map_err(|e| format!("发送结果失败: {e}"))?;
-
         match outcome {
             Ok(o) => {
                 if o.newly_paired {
                     // 首次配对必须由本机用户在图形界面确认：
                     // 否则任何能远程执行命令的人都能把设备加进白名单。
                     let peer_id = rd_core::identity::format_id(&o.peer_pubkey);
-                    if !confirm(&peer_id, &"对方".to_string()) {
+                    if !confirm(&peer_id, &from.to_string()) {
+                        // 拒绝必须回 FAIL。先回 OK 的话对端会以为握手成功，
+                        // 然后一直推流却收不到画面。
+                        rx.send_raw_to(&encode_fail("本机用户拒绝了这次授权"), from)
+                            .map_err(|e| format!("发送结果失败: {e}"))?;
                         last_err = Some("本机用户拒绝了这次授权".into());
                         continue;
                     }
                     let _ = trust.add(o.peer_pubkey, "配对设备", Permission::Control, now_secs());
                     let _ = trust.save();
                 }
+                rx.send_raw_to(&resp, from).map_err(|e| format!("发送结果失败: {e}"))?;
                 return Ok(Arc::new(o.session));
             }
             Err(e) => {
+                rx.send_raw_to(&resp, from).map_err(|e| format!("发送结果失败: {e}"))?;
                 last_err = Some(e.to_string());
                 continue;
             }
@@ -165,22 +169,25 @@ pub fn host_handshake_on_sender(
             continue;
         }
         let (resp, outcome) = hh.on_auth(&auth_pkt);
-        tx.send_raw_to(&resp, from).map_err(|e| format!("发送结果失败: {e}"))?;
         match outcome {
             Ok(o) => {
                 if o.newly_paired {
                     // 首次配对必须由本机用户确认（见 host_handshake 的说明）
                     let peer_id = rd_core::identity::format_id(&o.peer_pubkey);
                     if !confirm(&peer_id, &from.to_string()) {
+                        tx.send_raw_to(&encode_fail("本机用户拒绝了这次授权"), from)
+                            .map_err(|e| format!("发送结果失败: {e}"))?;
                         last_err = Some("本机用户拒绝了这次授权".into());
                         continue;
                     }
                     let _ = trust.add(o.peer_pubkey, "配对设备", Permission::Control, now_secs());
                     let _ = trust.save();
                 }
+                tx.send_raw_to(&resp, from).map_err(|e| format!("发送结果失败: {e}"))?;
                 return Ok((Arc::new(o.session), from));
             }
             Err(e) => {
+                tx.send_raw_to(&resp, from).map_err(|e| format!("发送结果失败: {e}"))?;
                 last_err = Some(e.to_string());
                 continue;
             }
