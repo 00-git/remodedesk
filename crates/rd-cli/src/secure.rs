@@ -3,40 +3,12 @@
 //! 控制端主动发起，被控端等待；握手成功后双方拿到同一套会话密钥，
 //! 之后的帧和控制包全部加密（见 rd-net 的 session 逻辑）。
 
-use rd_core::handshake::{
-    encode_fail, ClientHandshake, CodeKind, CodeSpec, HostHandshake, HostPolicy, Session,
-};
+use rd_core::access::AccessConfig;
+use rd_core::handshake::{encode_fail, ClientHandshake, CodeKind, HostHandshake, Session};
 use rd_core::identity::Identity;
-use rd_core::trust::{Permission, TrustStore};
+use rd_core::security::{EventKind, EventLog};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-/// 老的 `TrustStore` + 单个配对码 → 握手策略（#39 之后由 access.json 直接构造）
-fn policy_from_trust(trust: &TrustStore, code: Option<String>) -> HostPolicy {
-    HostPolicy {
-        allow_control: true,
-        codes: code
-            .map(|c| {
-                vec![CodeSpec {
-                    kind: CodeKind::Temp,
-                    code: c,
-                }]
-            })
-            .unwrap_or_default(),
-        trusted: trust
-            .list()
-            .iter()
-            .map(|d| rd_core::access::PairedDevice {
-                id: rd_core::identity::format_id(&d.pubkey).replace(' ', ""),
-                name: d.name.clone(),
-                pk: d.pubkey.iter().map(|b| format!("{b:02x}")).collect(),
-                added: d.added_at,
-                permission: d.permission,
-                assist: false,
-            })
-            .collect(),
-    }
-}
 
 /// 控制端：向被控端发起握手。`code` 是首次配对时被控端屏幕上显示的 6 位码。
 pub fn client_handshake(
@@ -56,6 +28,10 @@ pub fn client_handshake(
             let Some(reply) = tx.recv_raw(200) else {
                 continue;
             };
+            // 被控端直接拒绝（总开关关闭、协助关闭）时要立刻报错，不能当成噪声丢掉
+            if let Some(reason) = rd_core::handshake::fail_reason(&reply) {
+                return Err(format!("握手被拒绝: {reason}"));
+            }
             // 不是 REPLY 的包（比如别人发的控制包）直接跳过
             let Ok(auth) = ch.on_reply(&reply) else {
                 continue;
@@ -86,8 +62,6 @@ pub fn client_handshake(
 pub fn host_handshake(
     rx: &mut rd_net::UdpReceiver,
     id: &Identity,
-    trust: &mut TrustStore,
-    code: Option<String>,
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Arc<Session>, String> {
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -97,8 +71,9 @@ pub fn host_handshake(
         let Some((pkt, from)) = rx.recv_raw(500) else {
             continue;
         };
-        // 每次来一个 HELLO 都重建状态机（可能是别人在扫）
-        let mut hh = HostHandshake::new(id, policy_from_trust(trust, code.clone()));
+        // 每次来一个 HELLO 都重读配置并重建状态机（可能是别人在扫，开关也可能刚被改）
+        let mut cfg = AccessConfig::load();
+        let mut hh = HostHandshake::new(id, cfg.host_policy());
         let reply = match hh.on_hello(&pkt) {
             Ok(r) => r,
             Err(_) => continue, // 不是握手包，忽略
@@ -122,19 +97,24 @@ pub fn host_handshake(
         match outcome {
             Ok(o) => {
                 if o.newly_paired {
-                    // 首次配对必须由本机用户在图形界面确认：
-                    // 否则任何能远程执行命令的人都能把设备加进白名单。
+                    // 首次配对必须由本机用户确认：否则拿到远程 shell 的人能自己加白名单
                     let peer_id = rd_core::identity::format_id(&o.peer_pubkey);
                     if !confirm(&peer_id, &from.to_string()) {
-                        // 拒绝必须回 FAIL。先回 OK 的话对端会以为握手成功，
-                        // 然后一直推流却收不到画面。
                         rx.send_raw_to(&encode_fail("本机用户拒绝了这次授权"), from)
                             .map_err(|e| format!("发送结果失败: {e}"))?;
                         last_err = Some("本机用户拒绝了这次授权".into());
                         continue;
                     }
-                    let _ = trust.add(o.peer_pubkey, "配对设备", Permission::Control, now_secs());
-                    let _ = trust.save();
+                    cfg.record_assist(&o.peer_pubkey, now_secs());
+                    // 临时码用成功即轮换，进程被杀也不会漏
+                    if o.code_kind == Some(CodeKind::Temp) {
+                        let _ = cfg.rotate_temp();
+                    }
+                    if let Err(e) = cfg.save() {
+                        eprintln!("保存授权失败: {e}");
+                    }
+                    let mut log = EventLog::load();
+                    let _ = log.append(EventKind::PairAdded, &peer_id, now_secs());
                 }
                 rx.send_raw_to(&resp, from).map_err(|e| format!("发送结果失败: {e}"))?;
                 return Ok(Arc::new(o.session));
@@ -172,8 +152,6 @@ fn now_secs() -> u64 {
 pub fn host_handshake_on_sender(
     tx: &rd_net::UdpSender,
     id: &Identity,
-    trust: &mut TrustStore,
-    code: Option<String>,
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<(Arc<Session>, std::net::SocketAddr), String> {
     let deadline = Instant::now() + Duration::from_secs(300);
@@ -183,7 +161,8 @@ pub fn host_handshake_on_sender(
         let Some((pkt, from)) = tx.recv_raw_from(500) else {
             continue;
         };
-        let mut hh = HostHandshake::new(id, policy_from_trust(trust, code.clone()));
+        let mut cfg = AccessConfig::load();
+        let mut hh = HostHandshake::new(id, cfg.host_policy());
         let reply = match hh.on_hello(&pkt) {
             Ok(r) => r,
             Err(_) => continue, // 不是握手包
@@ -215,8 +194,15 @@ pub fn host_handshake_on_sender(
                         last_err = Some("本机用户拒绝了这次授权".into());
                         continue;
                     }
-                    let _ = trust.add(o.peer_pubkey, "配对设备", Permission::Control, now_secs());
-                    let _ = trust.save();
+                    cfg.record_assist(&o.peer_pubkey, now_secs());
+                    if o.code_kind == Some(CodeKind::Temp) {
+                        let _ = cfg.rotate_temp();
+                    }
+                    if let Err(e) = cfg.save() {
+                        eprintln!("保存授权失败: {e}");
+                    }
+                    let mut log = EventLog::load();
+                    let _ = log.append(EventKind::PairAdded, &peer_id, now_secs());
                 }
                 tx.send_raw_to(&resp, from).map_err(|e| format!("发送结果失败: {e}"))?;
                 return Ok((Arc::new(o.session), from));
@@ -254,6 +240,9 @@ pub fn client_handshake_on_receiver(
             };
             if from != peer && !sent_auth {
                 continue;
+            }
+            if let Some(reason) = rd_core::handshake::fail_reason(&pkt) {
+                return Err(format!("握手被拒绝: {reason}"));
             }
             if sent_auth {
                 // 等 OK

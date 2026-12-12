@@ -61,22 +61,47 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
     let mut net = if let Some(port) = arg_after("--listen").and_then(|s| s.parse::<u16>().ok()) {
         let bound = rd_net::UdpSender::bind(port)?;
         let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
-        let code = arg_after("--code").unwrap_or_else(secure::generate_code);
+        let mut cfg = rd_core::access::AccessConfig::load();
+        if cfg.temp_code.is_none() {
+            let _ = cfg.rotate_temp();
+            let _ = cfg.save();
+        }
+        if let Some(code) = arg_after("--code") {
+            if cfg.allow_assist {
+                cfg.temp_code = Some(code);
+            } else {
+                eprintln!("--code 已忽略：他人协助已关闭（rd access allow-assist on）");
+            }
+        }
         println!("本机识别码    {}", id.device_id());
-        println!("配对码        {code}");
+        if cfg.allow_assist {
+            println!(
+                "验证码        {}（{}）",
+                cfg.temp_code.as_deref().unwrap_or("-"),
+                if cfg.code_mode == rd_core::access::CodeMode::Fixed {
+                    "固定"
+                } else {
+                    "临时，用一次即更换"
+                }
+            );
+        } else {
+            println!("他人协助      已关闭（rd access allow-assist on）");
+        }
         println!("监听端口      {port}（等控制端连上来）");
+        if !cfg.allow_assist && cfg.is_empty() {
+            eprintln!("提示：协助已关闭且没有已配对设备，现在谁也连不进来。");
+            eprintln!("      允许验证码配对：rd access allow-assist on");
+        }
+        if !cfg.allow_control {
+            eprintln!("提示：总开关已关闭（rd access allow-control on），连接会被直接拒绝。");
+        }
         // 局域网发现：等握手的同时应答"谁在找这个识别码"，让控制端只输码就能连
         if rd_net::lan::spawn_responder(id.device_id_digits(), port, id.fingerprint()).is_some() {
             println!("局域网发现    UDP {}（同网段可只输识别码连接）", rd_net::lan::port());
         }
-        let mut trust = rd_core::trust::TrustStore::load();
-        let (s, peer) = secure::host_handshake_on_sender(
-            &bound,
-            &id,
-            &mut trust,
-            Some(code),
-            &|dev_id, addr| rd_win::gui::confirm_pairing(dev_id, addr),
-        )?;
+        let (s, peer) = secure::host_handshake_on_sender(&bound, &id, &|dev_id, addr| {
+            rd_win::gui::confirm_pairing(dev_id, addr)
+        })?;
         let mut b = bound;
         b.connect_to(peer)?;
         record_device(&s.peer_pubkey, &peer.to_string(), "");
@@ -330,14 +355,14 @@ pub fn play(port: u16, connect_hint: Option<std::net::SocketAddr>) -> Result<(),
             }
             rx.set_read_timeout_ms(5)?;
         } else {
-        let mut trust = rd_core::trust::TrustStore::load();
-        match secure::host_handshake(
-            &mut rx,
-            &id,
-            &mut trust,
-            Some(code),
-            &|dev_id, addr| rd_win::gui::confirm_pairing(dev_id, addr),
-        ) {
+        let mut cfg = rd_core::access::AccessConfig::load();
+        if cfg.temp_code.is_none() {
+            let _ = cfg.rotate_temp();
+            let _ = cfg.save();
+        }
+        match secure::host_handshake(&mut rx, &id, &|dev_id, addr| {
+            rd_win::gui::confirm_pairing(dev_id, addr)
+        }) {
             Ok(s) => {
                 rx.set_session(s);
                 println!("握手成功：此后只接受加密包");

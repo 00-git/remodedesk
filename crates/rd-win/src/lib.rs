@@ -24,6 +24,8 @@ pub mod gpu;
 #[cfg(windows)]
 pub mod power;
 pub mod softenc;
+#[cfg(windows)]
+pub mod console;
 
 use rd_core::caps::Capabilities;
 use rd_core::frame::Frame;

@@ -4,7 +4,7 @@ mod punch;
 mod secure;
 mod commands;
 
-use commands::{capture, decode_file, display, displays, encode, play, recv, self_test, send, shot};
+use commands::{access_cmd, capture, decode_file, display, displays, encode, play, recv, self_test, send, shot};
 
 use rd_core::proto::VERSION;
 use rd_core::traits::Capturer;
@@ -252,80 +252,49 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "init" => {
+            match access_cmd::init() {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("初始化失败: {e}");
+                    std::process::ExitCode::from(1)
+                }
+            }
+        }
+        "access" => {
+            match access_cmd::run() {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::ExitCode::from(1)
+                }
+            }
+        }
+        // 旧命令名保留，只读；授权管理走 rd access
         "trust" => {
-            use rd_core::trust::{Permission, TrustStore};
+            let cfg = rd_core::access::AccessConfig::load();
             let sub = std::env::args().nth(2).unwrap_or_else(|| "list".to_string());
-            let mut store = TrustStore::load();
-            match sub.as_str() {
-                "list" => {
-                    let path = rd_core::trust_path();
-                    if let Some(p) = &path {
-                        println!("授权列表文件: {}", p.display());
-                    }
-                    if store.is_empty() {
-                        println!("（还没有授权任何设备）");
-                        println!("配对成功后会自动出现在这里；也可以手动：rd trust add <公钥hex> [备注名]");
-                    } else {
-                        println!("{:<13} {:<10} {:<8} {}", "识别码", "权限", "备注", "公钥前 8 位");
-                        for d in store.list() {
-                            let pk = d.pubkey;
-                            let short: String = pk.iter().take(4).map(|b| format!("{b:02x}")).collect();
-                            println!(
-                                "{:<13} {:<10} {:<8} {}",
-                                d.device_id(),
-                                d.permission.as_str(),
-                                d.name,
-                                short
-                            );
-                        }
-                    }
-                }
-                "add" => {
-                    let Some(pk_hex) = std::env::args().nth(3) else {
-                        eprintln!("用法: rd trust add <公钥hex(64位)> [备注名]");
-                        return std::process::ExitCode::from(1);
-                    };
-                    let name = std::env::args().nth(4).unwrap_or_default();
-                    let bytes = match hex32(&pk_hex) {
-                        Some(b) => b,
-                        None => {
-                            eprintln!("公钥必须是 64 位十六进制");
-                            return std::process::ExitCode::from(1);
-                        }
-                    };
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let added = store.add(bytes, &name, Permission::Control, now);
-                    if let Err(e) = store.save() {
-                        eprintln!("保存失败: {e}");
-                        return std::process::ExitCode::from(1);
-                    }
+            if sub != "list" {
+                eprintln!("rd trust 只保留查看功能；授权管理请用 rd access（如 rd access pair rm <识别码>）");
+                return std::process::ExitCode::from(1);
+            }
+            if let Some(p) = rd_core::access_path() {
+                println!("授权文件: {}", p.display());
+            }
+            if cfg.is_empty() {
+                println!("（还没有授权任何设备）");
+                println!("首次配对成功后会出现在这里");
+            } else {
+                println!("{:<13} {:<10} {:<8} {}", "识别码", "权限", "备注", "公钥前 8 位");
+                for d in &cfg.paired {
+                    let short: String = d.pk.chars().take(8).collect();
                     println!(
-                        "{}设备：识别码 {}",
-                        if added { "已授权" } else { "已更新" },
-                        rd_core::identity::format_id(&bytes)
+                        "{:<13} {:<10} {:<8} {}",
+                        d.id,
+                        d.permission.as_str(),
+                        d.name,
+                        short
                     );
-                }
-                "rm" => {
-                    let Some(digits) = std::env::args().nth(3) else {
-                        eprintln!("用法: rd trust rm <九位识别码>");
-                        return std::process::ExitCode::from(1);
-                    };
-                    if store.remove_by_id(&digits) {
-                        if let Err(e) = store.save() {
-                            eprintln!("保存失败: {e}");
-                            return std::process::ExitCode::from(1);
-                        }
-                        println!("已撤销 {digits}");
-                    } else {
-                        println!("没找到识别码 {digits}");
-                    }
-                }
-                other => {
-                    eprintln!("未知子命令: {other}（可用: list / add / rm）");
-                    return std::process::ExitCode::from(1);
                 }
             }
             std::process::ExitCode::SUCCESS

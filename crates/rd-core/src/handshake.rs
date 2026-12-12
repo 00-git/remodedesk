@@ -278,6 +278,15 @@ pub fn encode_fail(reason: &str) -> Vec<u8> {
     v
 }
 
+/// 如果这是 FAIL 报文，返回拒绝原因
+pub fn fail_reason(buf: &[u8]) -> Option<String> {
+    if buf.len() >= 2 && buf[0] == MAGIC_FAIL {
+        Some(String::from_utf8_lossy(&buf[2..]).to_string())
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------- 客户端
 
 enum ClientState {
@@ -862,8 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn hello_decode_rejects_short_and_bad_version() {
-        assert!(matches!(Hello::decode(&[0x48]), Err(HandshakeError::Short)));
+    fn hello_decode_rejects_short_and_bad_version() {        assert!(matches!(Hello::decode(&[0x48]), Err(HandshakeError::Short)));
         let mut h = Hello {
             client_pub: [1u8; 32],
             c_eph: [2u8; 32],
@@ -872,5 +880,13 @@ mod tests {
         .encode();
         h[1] = 9;
         assert!(matches!(Hello::decode(&h), Err(HandshakeError::Version(9))));
+    }
+
+    #[test]
+    fn fail_reason_is_readable() {
+        let pkt = encode_fail("本机已关闭远程控制");
+        assert_eq!(fail_reason(&pkt).as_deref(), Some("本机已关闭远程控制"));
+        assert!(fail_reason(&encode_ok()).is_none());
+        assert!(fail_reason(b"").is_none());
     }
 }

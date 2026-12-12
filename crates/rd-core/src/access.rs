@@ -252,6 +252,49 @@ impl AccessConfig {
         self.paired.is_empty()
     }
 
+    /// 轮换临时验证码（6 位，密码学随机）
+    pub fn rotate_temp(&mut self) -> Result<String, String> {
+        let code = random_code()?;
+        self.temp_code = Some(code.clone());
+        Ok(code)
+    }
+
+    /// 转成握手策略：协助关闭时不提供任何码
+    pub fn host_policy(&self) -> crate::handshake::HostPolicy {
+        let mut codes = Vec::new();
+        if self.allow_assist {
+            match self.code_mode {
+                CodeMode::Temp => {
+                    if let Some(c) = &self.temp_code {
+                        codes.push(crate::handshake::CodeSpec {
+                            kind: crate::handshake::CodeKind::Temp,
+                            code: c.clone(),
+                        });
+                    }
+                }
+                CodeMode::Fixed => {
+                    if let Some(c) = &self.fixed_code {
+                        codes.push(crate::handshake::CodeSpec {
+                            kind: crate::handshake::CodeKind::Fixed,
+                            code: c.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        crate::handshake::HostPolicy {
+            allow_control: self.allow_control,
+            codes,
+            trusted: self.paired.clone(),
+        }
+    }
+
+    /// 记录一台靠验证码进来的协助设备，权限取 `assist_permission`
+    pub fn record_assist(&mut self, peer: &[u8; 32], now: u64) -> bool {
+        let perm = self.assist_permission;
+        self.add(peer, "协助设备", perm, true, now)
+    }
+
     pub fn find(&self, pk: &[u8; 32]) -> Option<&PairedDevice> {
         let want = hex(pk);
         self.paired.iter().find(|d| d.pk.eq_ignore_ascii_case(&want))
@@ -304,6 +347,13 @@ fn tmp_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".tmp");
     path.with_file_name(name)
+}
+
+/// 6 位密码学随机验证码
+fn random_code() -> Result<String, String> {
+    let mut b = [0u8; 4];
+    getrandom::getrandom(&mut b).map_err(|e| format!("生成验证码失败: {e}"))?;
+    Ok(format!("{:06}", u32::from_le_bytes(b) % 1_000_000))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -490,5 +540,63 @@ mod tests {
         assert!(j.contains("\"permission\":\"view\""));
         let back: PairedDevice = serde_json::from_str(&j).unwrap();
         assert_eq!(back.permission, Permission::ViewOnly);
+    }
+
+    #[test]
+    fn policy_has_no_codes_when_assist_disabled() {
+        let mut cfg = AccessConfig::fresh();
+        cfg.allow_assist = false;
+        cfg.temp_code = Some("123456".into());
+        let p = cfg.host_policy();
+        assert!(p.allow_control);
+        assert!(p.codes.is_empty(), "协助关闭时不应给出任何码");
+    }
+
+    #[test]
+    fn policy_exposes_temp_or_fixed_code() {
+        let mut cfg = AccessConfig::fresh();
+        cfg.allow_assist = true;
+        cfg.temp_code = Some("123456".into());
+        let p = cfg.host_policy();
+        assert_eq!(p.codes.len(), 1);
+        assert_eq!(p.codes[0].kind, crate::handshake::CodeKind::Temp);
+        assert_eq!(p.codes[0].code, "123456");
+
+        cfg.code_mode = CodeMode::Fixed;
+        cfg.fixed_code = Some("654321".into());
+        let p = cfg.host_policy();
+        assert_eq!(p.codes.len(), 1);
+        assert_eq!(p.codes[0].kind, crate::handshake::CodeKind::Fixed);
+        assert_eq!(p.codes[0].code, "654321");
+    }
+
+    #[test]
+    fn policy_passes_total_switch_through() {
+        let mut cfg = AccessConfig::fresh();
+        cfg.allow_control = false;
+        assert!(!cfg.host_policy().allow_control);
+        cfg.allow_control = true;
+        assert!(cfg.host_policy().allow_control);
+    }
+
+    #[test]
+    fn rotate_temp_changes_code() {
+        let mut cfg = AccessConfig::fresh();
+        cfg.temp_code = Some("111111".into());
+        let code = cfg.rotate_temp().unwrap();
+        assert_eq!(code.len(), 6);
+        assert!(code.chars().all(|c| c.is_ascii_digit()));
+        assert_ne!(cfg.temp_code.as_deref(), Some("111111"));
+        let again = cfg.rotate_temp().unwrap();
+        assert_ne!(again, code);
+    }
+
+    #[test]
+    fn assist_device_gets_configured_permission() {
+        let mut cfg = AccessConfig::fresh();
+        cfg.assist_permission = Permission::ViewOnly;
+        assert!(cfg.record_assist(&key(9), 5));
+        assert_eq!(cfg.paired[0].permission, Permission::ViewOnly);
+        assert!(cfg.paired[0].assist);
     }
 }
