@@ -2,6 +2,7 @@
 
 mod punch;
 mod secure;
+mod identity_store;
 mod commands;
 
 use commands::{access_cmd, capture, decode_file, display, displays, encode, play, recv, self_test, send, shot};
@@ -248,7 +249,7 @@ fn main() -> std::process::ExitCode {
             if reset {
                 let _ = std::fs::remove_file(&path);
             }
-            match rd_core::identity::Identity::load_or_create() {
+            match identity_store::load_or_create() {
                 Ok(id) => {
                     println!("设备识别码   {}", id.device_id());
                     println!("（输入时不用空格，就是 {}）", id.device_id_digits());
@@ -409,7 +410,7 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         "gui" => {
-            let id = match rd_core::identity::Identity::load_or_create() {
+            let id = match identity_store::load_or_create() {
                 Ok(id) => id,
                 Err(e) => {
                     eprintln!("读取身份失败: {e}");

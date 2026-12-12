@@ -60,7 +60,7 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
     let mut host_session: Option<std::sync::Arc<rd_core::handshake::Session>> = None;
     let mut net = if let Some(port) = arg_after("--listen").and_then(|s| s.parse::<u16>().ok()) {
         let bound = rd_net::UdpSender::bind(port)?;
-        let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
+        let id = crate::identity_store::load_or_create()?;
         let mut cfg = rd_core::access::AccessConfig::load();
         if cfg.temp_code.is_none() {
             let _ = cfg.rotate_temp();
@@ -136,7 +136,7 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
         };
 
     if !is_host && std::env::args().any(|a| a == "--secure") {
-        let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
+        let id = crate::identity_store::load_or_create()?;
         println!("本机识别码    {}", id.device_id());
         let code = arg_after("--code");
         match secure::client_handshake(&net, &id, code) {
@@ -332,7 +332,7 @@ pub fn play(port: u16, connect_hint: Option<std::net::SocketAddr>) -> Result<(),
     // connect_hint 来自 `rd connect <识别码>`：地址是解析出来的，argv 里没有 --connect，
     // 所以这里必须把它当成"已请求加密 + 主动连接"。
     if connect_hint.is_some() || std::env::args().any(|a| a == "--secure") {
-        let id = rd_core::identity::Identity::load_or_create().map_err(|e| e.to_string())?;
+        let id = crate::identity_store::load_or_create()?;
         let code = arg_after("--code").unwrap_or_else(secure::generate_code);
         // --connect <addr>：控制端主动连被控端（正常用法）
         // 不传则退回旧行为：自己监听，等被控端推过来

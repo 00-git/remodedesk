@@ -30,6 +30,8 @@ pub mod console;
 pub mod elevate;
 #[cfg(windows)]
 pub mod eventlog;
+#[cfg(windows)]
+pub mod dpapi;
 
 use rd_core::caps::Capabilities;
 use rd_core::frame::Frame;
