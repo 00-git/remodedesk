@@ -266,6 +266,53 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "invite" => {
+            let port = std::env::args()
+                .nth(2)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(9000);
+            match identity_store::load_or_create() {
+                Ok(id) => {
+                    let ip = rd_net::netdiag::local_v4()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| "127.0.0.1".into());
+                    println!("{}@{ip}:{port}", id.device_id_digits());
+                }
+                Err(e) => {
+                    eprintln!("读取身份失败: {e}");
+                    return std::process::ExitCode::from(1);
+                }
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        "join" => {
+            // 邀请码：<九位识别码>@<地址>:<端口>
+            let Some(code) = std::env::args().nth(2) else {
+                eprintln!("用法: rd join <九位识别码>@<地址>:<端口>");
+                return std::process::ExitCode::from(1);
+            };
+            let Some((id, addr)) = code.split_once('@') else {
+                eprintln!("邀请码格式不对，应为 <识别码>@<地址>:<端口>");
+                return std::process::ExitCode::from(1);
+            };
+            let digits: String = id.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() != 9 || addr.parse::<std::net::SocketAddr>().is_err() {
+                eprintln!("邀请码里的识别码或地址不合法");
+                return std::process::ExitCode::from(1);
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut list = rd_core::devices::DeviceList::load();
+            list.touch(&digits, addr, "邀请导入", now);
+            if let Err(e) = list.save() {
+                eprintln!("保存失败: {e}");
+                return std::process::ExitCode::from(1);
+            }
+            println!("已加入：{digits} → {addr}（之后可 rd connect {digits}）");
+            std::process::ExitCode::SUCCESS
+        }
         "init" => {
             match access_cmd::init() {
                 Ok(()) => std::process::ExitCode::SUCCESS,

@@ -51,6 +51,8 @@ impl std::error::Error for ResolveError {}
 /// 地址是从哪一级解析出来的（决定给用户的提示文案）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
+    /// mDNS 服务发现
+    Mdns,
     /// 局域网广播
     Lan,
     /// 上次连过的地址
@@ -60,6 +62,7 @@ pub enum Source {
 impl Source {
     pub fn label(&self) -> &'static str {
         match self {
+            Source::Mdns => "mDNS",
             Source::Lan => "局域网广播",
             Source::Remembered => "记忆地址",
         }
@@ -91,7 +94,18 @@ pub fn resolve_verbose(
     devices: &DeviceList,
     timeout: Duration,
 ) -> Result<Resolved, ResolveError> {
-    // 第①级：局域网广播。命中就不必再看历史地址——对端可能已经换了 IP。
+    // 第①级 mDNS：标准服务发现，跨网段设备也能应答
+    let mdns_budget = timeout.min(Duration::from_millis(500));
+    for (from, e) in crate::mdns::query(mdns_budget) {
+        if e.id == code.digits() {
+            return Ok(Resolved {
+                addrs: vec![SocketAddr::new(from.ip(), e.port)],
+                source: Source::Mdns,
+            });
+        }
+    }
+
+    // 第①级局域网广播。命中就不必再看历史地址——对端可能已经换了 IP。
     // 预算封顶 0.8 秒（#11 要求局域网 < 1 秒），外层 timeout 更小就听外层的。
     let lan_budget = timeout.min(crate::lan::QUERY_BUDGET);
     let answers = crate::lan::query(&code.digits(), lan_budget);

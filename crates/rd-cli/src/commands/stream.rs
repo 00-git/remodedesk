@@ -99,6 +99,20 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
         if rd_net::lan::spawn_responder(id.device_id_digits(), port, id.fingerprint()).is_some() {
             println!("局域网发现    UDP {}（同网段可只输识别码连接）", rd_net::lan::port());
         }
+        if let Some(ip) = rd_net::netdiag::local_v4() {
+            let entry = rd_net::mdns::Entry {
+                id: id.device_id_digits(),
+                port,
+                fingerprint: id.fingerprint(),
+                addr: ip,
+            };
+            if rd_net::mdns::spawn_responder(entry).is_some() {
+                println!(
+                    "mDNS          _remodedesk._udp.local（邀请码：{}）",
+                    format!("{}@{ip}:{port}", id.device_id_digits())
+                );
+            }
+        }
         // 打洞（可选）：先用同一个端口把 NAT 打开，再照常握手
         if let Some(list) = arg_after("--punch") {
             let cands = crate::punch::parse_candidates(&list);
