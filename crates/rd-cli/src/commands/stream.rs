@@ -31,6 +31,7 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
     }
     let mut d = opened.ok_or("采集失败：被控端屏幕关闭或已锁屏，读不到桌面")?;
     let _ = d.with_frame(200, |_tex| Ok(()))?;
+    let mut recovery = rd_win::dxgi::Recovery::new();
     // 静止桌面不发新帧会导致客户端黑屏，主动让桌面重绘一次
     rd_win::power::force_redraw();
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -252,7 +253,7 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
         // 先拿到一帧编码结果，再统一发送（NVENC 走纹理，软编走 CPU 抓帧）
         let mut payload: Option<(Vec<u8>, bool, u64)> = None;
         if let Some(e) = enc.as_mut() {
-            let got = d.with_frame(16, |tex| {
+            let got = match d.with_frame(16, |tex| {
                 let at = rd_net::now_us();
                 let t_enc = std::time::Instant::now();
                 let f = e.encode(tex, use_key)?;
@@ -264,7 +265,31 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
                 }
                 payload = Some((f.data, f.keyframe, at));
                 Ok(())
-            })?;
+            }) {
+                Ok(g) => {
+                    recovery.on_success();
+                    g
+                }
+                Err(e) if rd_win::dxgi::Duplicator::is_access_lost_msg(&e) => {
+                    match recovery.on_failure() {
+                        Some(delay) => {
+                            eprintln!("采集丢失（锁屏/切换分辨率/全屏），{:?} 后重建", delay);
+                            std::thread::sleep(delay);
+                            match rd_win::dxgi::Duplicator::open_default() {
+                                Ok(nd) => {
+                                    d = nd;
+                                    force_key = true;
+                                    pending_key = true;
+                                }
+                                Err(e2) => eprintln!("重建采集失败: {e2}"),
+                            }
+                        }
+                        None => return Err("采集反复失败（锁屏或显示器被断开）".into()),
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             if !got {
                 // 客户端刚连上会请求关键帧（force_key）。此时如果桌面是静止的，
                 // DXGI 不给新帧，只能干等——所以这里立刻逼一次重绘，把首帧时间从
@@ -286,7 +311,26 @@ pub fn send(peer: &str, frames: u64, kbps: u32, keyint: u64, fps_arg: Option<u32
             last_frame_at = std::time::Instant::now();
         } else if let Some(s) = soft.as_mut() {
             let at = rd_net::now_us();
-            match d.grab(16)? {
+            let grabbed = match d.grab(16) {
+                Ok(v) => {
+                    recovery.on_success();
+                    v
+                }
+                Err(e) => {
+                    if let Some(delay) = recovery.on_failure() {
+                        eprintln!("采集丢失（软编路径），{:?} 后重建", delay);
+                        std::thread::sleep(delay);
+                        if let Ok(nd) = rd_win::dxgi::Duplicator::open_default() {
+                            d = nd;
+                            force_key = true;
+                        }
+                    } else {
+                        return Err("采集反复失败（锁屏或显示器被断开）".into());
+                    }
+                    continue;
+                }
+            };
+            match grabbed {
                 Some(cf) => {
                     let data = s.encode_bgra(&cf.bgra, use_key)?;
                     payload = Some((data, use_key, at));

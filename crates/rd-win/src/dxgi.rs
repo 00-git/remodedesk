@@ -286,6 +286,12 @@ impl Duplicator {
         err.code() == DXGI_ERROR_ACCESS_LOST
     }
 
+    /// 字符串版：上层把错误转成了 String，用 HRESULT 文本判断
+    pub fn is_access_lost_msg(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("887a0026") || lower.contains("access lost") || lower.contains("access_lost")
+    }
+
     /// 拿到 D3D11 设备裸指针（给 NVENC 的 DIRECTX 设备类型用）。
     pub fn device_ptr(&self) -> *mut core::ffi::c_void {
         self.device.as_raw()
@@ -437,6 +443,64 @@ impl CaptureReport {
 }
 
 /// 跑一段采集，统计到底出不出帧、帧间隔多稳、桌面动不动。
+/// 采集故障恢复：ACCESS_LOST 后有序退避重建，超过上限就放弃（#7）
+#[derive(Debug, Default)]
+pub struct Recovery {
+    failures: u32,
+}
+
+impl Recovery {
+    pub const MAX: u32 = 5;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 记一次失败，返回建议的退避时间；`None` 表示已经反复失败，应放弃
+    pub fn on_failure(&mut self) -> Option<std::time::Duration> {
+        self.failures += 1;
+        if self.failures > Self::MAX {
+            return None;
+        }
+        let shift = (self.failures - 1).min(4);
+        Some(std::time::Duration::from_millis(100u64 << shift))
+    }
+
+    pub fn on_success(&mut self) {
+        self.failures = 0;
+    }
+
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::Recovery;
+    use std::time::Duration;
+
+    #[test]
+    fn backoff_grows_then_gives_up() {
+        let mut r = Recovery::new();
+        assert_eq!(r.on_failure(), Some(Duration::from_millis(100)));
+        assert_eq!(r.on_failure(), Some(Duration::from_millis(200)));
+        assert_eq!(r.on_failure(), Some(Duration::from_millis(400)));
+        assert_eq!(r.on_failure(), Some(Duration::from_millis(800)));
+        assert_eq!(r.on_failure(), Some(Duration::from_millis(1600)));
+        assert_eq!(r.on_failure(), None, "超过上限应放弃");
+    }
+
+    #[test]
+    fn success_resets() {
+        let mut r = Recovery::new();
+        r.on_failure();
+        r.on_failure();
+        r.on_success();
+        assert_eq!(r.failures(), 0);
+        assert_eq!(r.on_failure(), Some(Duration::from_millis(100)));
+    }
+}
 pub fn capture_report(frames: u64, timeout_ms: u32) -> Result<CaptureReport> {
     let mut d = Duplicator::open_default()?;
     println!(
