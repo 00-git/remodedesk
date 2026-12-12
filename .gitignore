@@ -19,3 +19,23 @@
 # 本地分析笔记（不进仓库）
 notes/
 
+
+# ---- AI 指令 / 人格文件：不入库 ----
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.cursorrules
+.cursor/
+.windsurf/
+.claude/
+.aider*
+.github/copilot-instructions.md
+.github/instructions/
+
+# ---- 文档与协作模板：不进版本库 ----
+README.md
+NOTICE.md
+CODE_SIGNING_POLICY.md
+third-party/README.md
+.github/ISSUE_TEMPLATE/
+.github/PULL_REQUEST_TEMPLATE.md
