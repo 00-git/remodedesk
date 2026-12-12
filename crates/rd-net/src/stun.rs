@@ -116,4 +116,3 @@ fn parse_response(buf: &[u8], txid: &[u8; 12]) -> Option<SocketAddr> {
     None
 }
 
-use std::net::ToSocketAddrs;

@@ -7,11 +7,11 @@
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+    CreateCompatibleDC, CreateDIBSection, DeleteObject, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, ShowWindow, UpdateLayeredWindow, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    CreateWindowExW, ShowWindow, UpdateLayeredWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
@@ -43,7 +43,7 @@ impl Overlay {
                 None,
             )
             .ok()?;
-            ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOW);
+            let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOW);
             let mem_dc = CreateCompatibleDC(None);
             Some(Self {
                 hwnd,

@@ -1,9 +1,8 @@
-//! 閺堚偓鐏忓繑鎸遍弨鎯ф珤閿涙瓗DP 閺€鑸电ウ 閳?openh264 鏉烆垵袙 閳?GDI 娑撳﹤鐫嗛妴?
+//! 最小播放器：UDP 收流 → openh264 软解 → GDI 上屏
 //!
-//! 閻╊喚娈戦弰顖氬帥閹跺鈧矁鍏橀惇瀣煂鏉╂粎顏悽濠氭桨閵嗗秷绻栨稉顏堟４閻滎垱澧﹂柅姘モ偓鍌濊拫鐟?+ CPU 鏉烆剛鐖滄稉宥嗘Ц閺堚偓缂佸牆鑸伴幀渚婄礉
+//! 目的是先把「能看到远端画面」这个闭环打通。软件解码 + CPU 转换不是最终形态，
 //! 閸氬酣娼版导姘床閹?Media Foundation / D3D11VA 绾兛娆㈢憴锝囩垳 + flip model 閸涘牏骞囬妴?
 
-use std::ffi::c_void;
 
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
@@ -16,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassW, SW_SHOW, ShowWindow, TranslateMessage, WM_KEYDOWN, WM_QUIT,
+    PeekMessageW, RegisterClassW, SW_SHOW, ShowWindow, TranslateMessage, WM_QUIT,
     WNDCLASSW, WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE,
 };
 
@@ -24,7 +23,7 @@ use std::sync::Mutex;
 
 use rd_core::input::InputEvent;
 
-/// 缁愭褰涘☉鍫熶紖缁捐法鈻奸弨鍫曟肠鏉堟挸鍙嗛敍灞煎瘜瀵邦亞骞嗛崣鏍泲閸欐垿鈧降鈧?
+/// 窗口消息线程收集输入，主循环取走发送
 static EVENTS: Mutex<Vec<InputEvent>> = Mutex::new(Vec::new());
 
 fn push_mouse_abs(hwnd: HWND, lp: LPARAM) {
@@ -114,7 +113,7 @@ pub struct Player {
     pub decode_errors: u64,
     pub none_count: u64,
     pub calls: u64,
-    /// 娑撳銆嶉懓妤佹閿涘牆浜曠粔鎺炵礉缁鳖垵顓搁敍?
+    /// 三项耗时（微秒，累计值）
     pub t_decode_us: u64,
     pub t_convert_us: u64,
     pub t_paint_us: u64,
@@ -126,10 +125,6 @@ pub struct Player {
     present: Vec<u8>,
     pw: i32,
     ph: i32,
-    /// 缩放用的中间缓冲和边界表（避免每帧重新分配和做除法）
-    tmp: Vec<u8>,
-    col_bounds: Vec<usize>,
-    row_bounds: Vec<usize>,
     // 双缓冲：先画到后台位图再 BitBlt，避免闪烁
     back_dc: windows::Win32::Graphics::Gdi::HDC,
     back_bmp: windows::Win32::Graphics::Gdi::HBITMAP,
@@ -189,7 +184,7 @@ impl Player {
             )
         }
         .map_err(|e| e.to_string())?;
-        unsafe { ShowWindow(hwnd, SW_SHOW) };
+        unsafe { let _ = ShowWindow(hwnd, SW_SHOW); };
 
         // 作为子窗口时铺满父窗口的客户区，否则固定 1280x720 会溢出或留白
         if let Some(p) = parent {
@@ -242,9 +237,6 @@ impl Player {
             present: Vec::new(),
             pw: 0,
             ph: 0,
-            tmp: Vec::new(),
-            col_bounds: Vec::new(),
-            row_bounds: Vec::new(),
             back_dc: windows::Win32::Graphics::Gdi::HDC::default(),
             back_bmp: windows::Win32::Graphics::Gdi::HBITMAP::default(),
             back_w: 0,
@@ -270,16 +262,16 @@ impl Player {
                 return false;
             }
             unsafe {
-                TranslateMessage(&msg);
+                let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
         true
     }
 
-    /// 鐟欙絼绔寸敮褍鑻熼悽璁崇瑐閸樻眹鈧倽绻戦崶?true 鐞涖劎銇氱涵顔肩杽閻㈣绨℃稉鈧敮褋鈧?
+    /// 只有真正产出一帧时返回 true，供调用方决定是否喂给呈现管线
     ///
-    /// 濞夈劍鍓伴敍姝皃enh264 韫囧懘銆?*娑撯偓娑?NAL 娑撯偓娑?NAL 閸︽澘鏉?*閿涘本鏆ｅ▓?Annex-B 娑撯偓濞嗏€虫澓鏉╂稑骞撴导姘Г
+    /// 注意：openh264 要求一个 NAL 一个 NAL 地喂，整段 Annex-B 一次喂进去会报错
     /// dsRefLost/dsNoParamSets閵?
     /// 窗口句柄（自检与嵌入验证用）
     pub fn hwnd_isize(&self) -> isize {
@@ -332,7 +324,7 @@ impl Player {
         let tc = std::time::Instant::now();
         self.decoded += 1;
         if self.paint_stride > 1 && self.decoded % self.paint_stride as u64 != 0 {
-            // 閺堫剙鎶氶崣顏囆掗惍浣风瑝缂佹ê鍩楅敍姘棘閼板啫鎶氭穱婵囧瘮鏉╃偟鐢婚敍宀€绮崚璺虹磻闁库偓閸戝繐宕?
+            // 本帧只解码不绘制：参考帧保持连续，绘制开销省掉
             self.t_decode_us += tc.elapsed().as_micros() as u64;
             continue;
         }
@@ -395,14 +387,14 @@ impl Player {
         Ok(painted)
     }
 
-    /// 濮?N 鐢勫閸嬫矮绔村▎陇娴嗛幑?缂佹ê鍩楅妴鍌澬掗惍浣哥箑妞ょ粯鐦＄敮褔鍏橀崑姘剧礄閸氾箑鍨崣鍌濃偓鍐ㄦ姎閺傤厺绨￠敍澶涚礉
-    /// 缂佹ê鍩楅崚娆忓讲娴犮儰娑敍姘辩崶閸欙綀顫︾紓鈺佺毈閺?GDI 閻?HALFTONE 缂傗晜鏂佸鈧柨鈧鍫濄亣閿涘苯鍙忛悽璁崇窗缁夘垰甯囬妴?
+    /// 每 N 帧才做一次转绘制。解码必须每帧都做（否则参考帧断了），
+    /// 绘制则可以丢：窗口被缩小后 GDI 的 HALFTONE 缩放开销很大，全画会积压
     pub fn set_paint_stride(&mut self, n: u32) {
         self.paint_stride = n.max(1);
     }
 
-    /// 闁插秶鏁鹃張鈧崥搴濈鐢佲偓鍌滅崶閸欙綀顫﹂弨鐟板綁婢堆冪毈閹存牠浼勯幐鈥虫倵娑撳秳绱伴懛顏勫З闁插秶绮敍?
-    /// 鏉╂瑩鍣风拋鈺勭殶閻劍鏌熼幐澶婃祼鐎规岸顣堕悳鍥у煕娑撯偓濞嗏槄绱欐い杞扮┒鐠佲晝绮虹拋鈩冭癁鐏炲倸宓嗘担璺ㄦ暰闂堛垽娼ゅ顫瘍閸︺劌濮╅敍澶堚偓?
+    /// 重画最后一帧。窗口被改变大小或遮挡后不会自动重绘，
+    /// 这里让调用方按固定频率刷一次（顺便让统计浮层即使画面静止也在动）
     pub fn repaint(&mut self) {
         if self.gpu.is_some() {
             // GPU 模式下窗口表面归 swapchain，浮层用独立分层窗口画
@@ -447,7 +439,7 @@ impl Player {
         self.overlay = Some(ov);
     }
 
-    /// 鐠佸墽鐤嗙憰浣规▔缁€鍝勬躬閻㈠娼伴崣鍏呯瑓鐟欐帞娈戠紒鐔活吀鐞涘被鈧?
+    /// 设置要显示在画面右下角的统计行
     pub fn set_stats(&mut self, lines: Vec<String>) {
         self.stats = lines;
     }
@@ -521,7 +513,7 @@ impl Player {
             let mem = CreateCompatibleDC(Some(hdc));
             let old = SelectObject(mem, dib.into());
 
-            // 閼冲本娅欓敍姘磹闁繑妲戦崷鍡氼潡 + 1px 濞村懓绔熺痪鍖＄礄妫板嫪绠?alpha閿?
+            // 背景：半透明圆角 + 1px 浅边线（预留 alpha）
             let px = bits as *mut u8;
             for j in 0..h {
                 for i in 0..w {
@@ -568,14 +560,14 @@ impl Player {
                     // 手动 alpha 修补会越界写内存（会直接崩进程）
                     let tx = (w - pad - sz.cx).max(1);
                     let _ = TextOutW(mem, tx, ty, &u);
-                    // GDI 閸愭瑥鐡ф导姘Ω alpha 濞撳懏鍨?0閿涘矁顔囨稉瀣箹閸ф灏崺鐔衡棦閸氬氦藟閸ョ偞娼?
+                    // GDI 写字会把 alpha 清成 0，记下这块区域稍后补回
                     text_px.push((tx, ty));
                 }
                 ty += lh;
             }
 
-            // 閹跺﹥鏋冪€涙灏崺鐔烘畱 alpha 鐞涖儱娲栭崢姹団偓渚碊I 閸愭瑥鐡ф导姘Ω alpha 濞撳懏鍨?0閿?
-            // 閻╁瓨甯寸拋?255 娴兼碍濡搁幎妤呮暜姒昏儻绔熺紓妯哄綁閹存劒绗夐柅蹇旀閻ㄥ嫰绮﹂崸妤嬬礉閹碘偓娴犮儲瀵滄禍顔煎閸欏秵甯圭憰鍡欐磰閻滃洢鈧?
+            // 把文字区域的 alpha 补回去。GDI 写字会把 alpha 清成 0
+            // 直接填 255 会把抗锯齿边缘变成不透明的黑块，所以按亮度反推覆盖率
             for (tx, ty) in text_px {
                 let y0 = ty.max(0);
                 let y1 = (ty + lh).min(h);
@@ -621,90 +613,6 @@ impl Player {
         }
     }
 
-    /// 閹跺﹨袙閻礁鍤惃?RGB 鏉烆剚鍨?缁愭褰涚亸鍝勵嚟"閻?BGRA閿涘矂銆庢笟鍨粵闂勫秹鍣伴弽鏋偓?
-    ///
-    /// 娑斿澧犻弰顖涘Ω 1080p 閸樼喐鐗辨禍銈囩舶 GDI 閻?HALFTONE 閸樿崵缂夐敍灞界杽濞?13ms閿?
-    /// 閼奉亜绻侀崑?box filter 閸欘亣顩?4~6ms閿涘矁鈧奔绗?GDI 闁綀绔熼柅鈧崠鏍ㄥ灇 1:1 閹风柉绀夐敍鍨€2ms閿涘鈧?
-    fn build_present(&mut self) {
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(self.hwnd, &mut rect);
-        }
-        let cw = (rect.right - rect.left).max(1);
-        let chh = (rect.bottom - rect.top).max(1);
-        let fw = self.width as i32;
-        let fh = self.height as i32;
-        if fw <= 0 || fh <= 0 {
-            return;
-        }
-
-        self.present.resize((cw * chh * 4) as usize, 0);
-        self.pw = cw;
-        self.ph = chh;
-
-        if cw == fw && chh == fh {
-            for (src, dst) in self.rgb.chunks_exact(3).zip(self.present.chunks_exact_mut(4)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 255;
-            }
-            return;
-        }
-
-        // 两趟缩放：先水平缩到 cw，再垂直缩到 chh。
-        // 边界表只算一次，内层循环里没有除法和越界检查，比逐像素重算快 3 倍左右。
-        let fwu = fw as usize;
-        let fhu = fh as usize;
-        let cwu = cw as usize;
-        let chhu = chh as usize;
-
-        self.col_bounds.resize(cwu + 1, 0);
-        for dx in 0..=cwu {
-            self.col_bounds[dx] = ((dx as i64 * fwu as i64) / cwu as i64) as usize;
-        }
-        self.row_bounds.resize(chhu + 1, 0);
-        for dy in 0..=chhu {
-            self.row_bounds[dy] = ((dy as i64 * fhu as i64) / chhu as i64) as usize;
-        }
-
-        // 单趟 box filter：每个目标像素直接对源区域求均值。
-        // 两趟（先水平后垂直）要额外写读一张全尺寸中间图，实测反而慢 3 倍。
-        for dy in 0..chhu {
-            let y0 = self.row_bounds[dy].min(fhu - 1);
-            let y1 = self.row_bounds[dy + 1].max(y0 + 1).min(fhu);
-            let out_row = dy * cwu;
-            for dx in 0..cwu {
-                let x0 = self.col_bounds[dx].min(fwu - 1);
-                let x1 = self.col_bounds[dx + 1].max(x0 + 1).min(fwu);
-                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
-                // 内层是热点：用 unchecked 去掉每像素的边界检查。
-                // 索引范围由 y0/y1/x0/x1 保证在帧内，构造上不会越界。
-                unsafe {
-                    let src = self.rgb.as_ptr();
-                    for sy in y0..y1 {
-                        let base = sy * fwu;
-                        for sx in x0..x1 {
-                            let p = (base + sx) * 3;
-                            r += *src.add(p) as u32;
-                            g += *src.add(p + 1) as u32;
-                            b += *src.add(p + 2) as u32;
-                            n += 1;
-                        }
-                    }
-                }
-                // 除以 n 改成乘倒数：三个通道各做一次整数除法的话，
-                // 50 万个输出像素就是 150 万次 idiv，光这一步就占了大半时间。
-                let n = n.max(1);
-                let inv = 65536u32 / n;
-                let i = (out_row + dx) * 4;
-                self.present[i] = ((b * inv) >> 16) as u8;
-                self.present[i + 1] = ((g * inv) >> 16) as u8;
-                self.present[i + 2] = ((r * inv) >> 16) as u8;
-                self.present[i + 3] = 255;
-            }
-        }
-    }
     fn paint(&mut self) {
         if self.present.is_empty() || self.pw <= 0 || self.ph <= 0 {
             return;
@@ -905,7 +813,7 @@ pub fn selftest_embed() -> Result<String, String> {
             None,
         )
         .map_err(|e| format!("创建宿主窗口失败: {e}"))?;
-        ShowWindow(host, SW_SHOW);
+        let _ = ShowWindow(host, SW_SHOW);
 
         let player = Player::open_with_parent("remodedesk selftest", Some(host.0 as isize))?;
         let child = player.hwnd_isize();
@@ -936,6 +844,6 @@ unsafe extern "system" fn def_wndproc(
     msg: u32,
     wp: windows::Win32::Foundation::WPARAM,
     lp: windows::Win32::Foundation::LPARAM,
-) -> windows::Win32::Foundation::LRESULT {
+) -> windows::Win32::Foundation::LRESULT { unsafe {
     windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wp, lp)
-}
+}}

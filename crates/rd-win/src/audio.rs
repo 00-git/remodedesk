@@ -5,7 +5,6 @@
 
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
-use windows::core::Interface;
 
 pub struct AudioFormat {
     pub sample_rate: u32,
