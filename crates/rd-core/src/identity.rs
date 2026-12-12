@@ -3,15 +3,15 @@
 //! 设计要点（对应 issue #9）：
 //!
 //! - 身份 = 本机生成的一对 Ed25519 密钥，私钥只存在本机，不上传任何地方
-//! - 识别码 = SHA-256(公钥) 取模 10^9，显示成 `123 456 789`
+//! - 识别码 = SHA-256(公钥) 取前 8 字节 → 8 位有效数字 + 1 位 Luhn 校验位，
+//!   显示成 `123 456 789`（实现见 `codec`）
 //!   —— 由公钥派生，改设备名、换目录都不会改变它
-//! - 识别码只有约 30 位熵，**可以被枚举**，所以它只用来"找到设备"，
+//! - 识别码只有约 27 位熵，**可以被枚举**，所以它只用来"找到设备"，
 //!   真正的授权靠配对（6 位码）或已授权设备列表里的公钥
 //!
 //! 这套东西让"设备所有权"不需要任何账号服务器（见 issue #20）。
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use sha2::{Digest, Sha256};
 
 /// 身份文件头，方便以后换格式时识别版本
 const FILE_MAGIC: &str = "RDID1";
@@ -135,27 +135,15 @@ impl Identity {
 
 /// 由公钥算出九位识别码（任何设备都能算，用于校验公告是否属于这个码）
 pub fn format_id(pubkey: &[u8; 32]) -> String {
-    let mut h = Sha256::new();
-    h.update(b"remodedesk-device-id-v1");
-    h.update(pubkey);
-    let digest = h.finalize();
-    // 取前 8 字节当大端整数，对 10^9 取模，保证九位
-    let mut n: u64 = 0;
-    for b in &digest[..8] {
-        n = (n << 8) | *b as u64;
-    }
-    let id = n % 1_000_000_000;
-    let s = format!("{id:09}");
-    format!("{} {} {}", &s[0..3], &s[3..6], &s[6..9])
+    crate::codec::Code::from_pubkey(pubkey).format()
 }
 
 /// 校验一个公钥是否对应该识别码
 pub fn id_matches(pubkey: &[u8; 32], digits: &str) -> bool {
-    let want: String = digits.chars().filter(|c| c.is_ascii_digit()).collect();
-    if want.len() != 9 {
-        return false;
+    match crate::codec::Code::parse(digits) {
+        Ok(code) => code.matches_pubkey(pubkey),
+        Err(_) => false,
     }
-    format_id(pubkey).replace(' ', "") == want
 }
 
 /// 验签

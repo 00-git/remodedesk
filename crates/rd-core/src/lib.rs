@@ -8,6 +8,7 @@
 pub const CRATE_NAME: &str = "rd-core";
 
 pub mod identity;
+pub mod codec;
 pub mod trust;
 pub mod handshake;
 pub mod devices;
