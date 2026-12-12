@@ -12,6 +12,19 @@ use rd_win::WindowsCapturer;
 
 fn main() -> std::process::ExitCode {
     let arg = std::env::args().nth(1).unwrap_or_else(|| "probe".to_string());
+
+    // UAC 提权实例：只回答"我是不是管理员"，不碰任何业务文件（#40）
+    if arg == "--elevate-confirm-admin" {
+        let nonce = std::env::args().nth(2).unwrap_or_default();
+        let ok = validate_nonce(&nonce) && rd_win::elevate::is_elevated();
+        return std::process::ExitCode::from(if ok { 0 } else { 2 });
+    }
+
+    // 未确认的高危安全事件：任何命令启动都提示（events 本身除外）
+    if arg != "access" {
+        access_cmd::warn_unread();
+    }
+
     match arg.as_str() {
         "probe" => {
             probe();
@@ -735,6 +748,24 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// 取 `--name value` 形式的参数值
+/// 校验提权实例的 nonce：文件存在且内容一致，用完即删
+fn validate_nonce(nonce: &str) -> bool {
+    if nonce.is_empty() {
+        return false;
+    }
+    let Some(path) = rd_core::access_path()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .map(|d| d.join("elevate.nonce"))
+    else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let _ = std::fs::remove_file(&path);
+    text.trim() == nonce
+}
+
 fn arg_after(name: &str) -> Option<String> {
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {

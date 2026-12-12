@@ -26,6 +26,10 @@ pub mod power;
 pub mod softenc;
 #[cfg(windows)]
 pub mod console;
+#[cfg(windows)]
+pub mod elevate;
+#[cfg(windows)]
+pub mod eventlog;
 
 use rd_core::caps::Capabilities;
 use rd_core::frame::Frame;
