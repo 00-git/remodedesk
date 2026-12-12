@@ -6,18 +6,20 @@
 
 ## 特性
 
-- **低延迟**：1080p60 端到端约 5 ms（局域网实测）
+- **低延迟**：1080p60 端到端约 5 ms（局域网、静态桌面实测）
 - **硬件编码**：NVIDIA NVENC 纹理零拷贝；无 NVENC 时自动降级到 openh264 软编
 - **GPU 呈现**：YUV 上传 + shader 缩放 + 不等垂直同步的 SwapChain
+- **系统声音**：WASAPI loopback 采集 → 同一条 UDP 传输 → 控制端播放
 - **NAT 打洞**：公共 STUN + 双向 UDP 打洞，不需要中转服务器
 - **自适应节流**：接收端处理不过来时自动降速，延迟不会无限累积
-- **单文件**：发布产物 1.4 MB，无任何非系统 DLL 依赖
+- **全程加密**：X25519 握手 + ChaCha20-Poly1305，明文/重放/篡改一律拒绝
+- **安装包形态**：下载一个 setup.exe，安装后即可使用（不是绿色版）
 
 ## 用法
 
 ### 图形界面（最简单）
 
-两边都运行 `rd gui`：
+两边都双击 `rd.exe`（不带参数直接进界面）：
 
 ```
 A 机（被控） 点「等待连接（被控端）」
@@ -87,42 +89,52 @@ rd displays                           # 装好后确认虚拟显示器出现
 
 ## 构建
 
-需要 Rust 1.85+。Windows 上有两条路：
+需要 Rust 1.85+。界面用 [Slint](https://slint.dev)，编译期生成 Rust 代码，无运行时依赖。
 
 ```
 # 本地开发（GNU 工具链，需要 MinGW，产物依赖 3 个 DLL）
 cargo build --release
 
-# 发布（MSVC + 静态 CRT，单文件零依赖）
+# 发布（MSVC + 静态 CRT，编译产物不依赖非系统 DLL）
 RUSTFLAGS=-C target-feature=+crt-static cargo build --release
 ```
 
-发布产物由 GitHub Actions 的 `release` 工作流派生（MSVC），
-标签推送即可触发。
+发布产物由 GitHub Actions 的 `release` 工作流派生（MSVC），标签推送即可触发。
+
+关于体积：**目标是安装包（一个 setup.exe）**，不是绿色版。
+因此可以参考依赖成本——例如配置存储用 serde_json（约 200 KB），
+换来结构清晰和扩展性，这类取舍优先级高于省几百 KB。
+当前 `rd.exe` 约 6 MB（Slint 界面占大头）。
 
 ## 命令
 
+不带任何参数运行 = 打开主界面。带子命令则走命令行（给自动化和服务器用）。
+
 | 命令 | 说明 |
 | --- | --- |
+| `rd` | 打开主界面（等同双击） |
 | `rd displays` | 列出显示器 |
-| `rd send <addr:port>` | 采集并推流（被控端） |
-| `rd play <port>` | 收流并显示（控制端） |
+| `rd send <addr:port> [--listen <port>]` | 采集并推流（被控端）；`--listen` 表示等对方连上来 |
+| `rd play <port> [--connect <addr:port>]` | 收流并显示（控制端）；`--connect` 表示主动连被控端 |
 | `rd id [--reset]` | 本机识别码、公钥指纹、身份文件 |
-| `rd trust [list]` | 已授权设备 |
-| `rd trust add <公钥hex> [备注名]` | 手动授权一台设备 |
-| `rd trust rm <九位码>` | 撤销授权 |
+| `rd trust [list\|rm <九位码>]` | 已授权设备 |
+| `rd devices [list\|rm <九位码>]` | 最近连接过的设备（连过自动记录） |
 | `rd crypto` | 握手与加密自检（真实运算，含吞吐） |
 | `rd audio-test` | 系统声音采集测试（WASAPI loopback，3 秒） |
-| `rd gui` | 主窗口（识别码、连接表单） |
+| `rd uitest` | 界面自检：验证视频子窗口嵌入（父子关系/可见性/尺寸） |
 | `rd punch <port> [peer]` | NAT 打洞 |
 | `rd drivers` | 检测第三方驱动 |
-| `rd bench-enc2 [nv12]` | 编码性能基准（合成运动画面） |
+| `rd decoders` | 枚举系统里的 H.264 解码器 |
 | `rd encoders` | 枚举系统里的 H.264 编码器 |
+| `rd bench-enc2 [w] [h] [fps] [kbps] [nv12]` | 编码 + 解码性能基准（合成运动画面） |
 | `rd capture \| shot \| selftest` | 采集自检 |
+
+常用参数：`--secure`（加密）、`--code <配对码>`、`--audio`（系统声音）、
+`--fps <N>`、`--kbps <N>`、`--parent <hwnd>`（把画面嵌进指定窗口）。
 
 ## 性能
 
-实测（1920x1080，局域网环回，60fps）：
+实测（1920x1080，局域网环回，60fps，**静态桌面**）：
 
 | 环节 | 耗时 |
 | --- | --- |
@@ -132,7 +144,30 @@ RUSTFLAGS=-C target-feature=+crt-static cargo build --release
 | 呈现 | 0.0 ms |
 | **合计** | **~5 ms** |
 
+**注意**：上面的解码数字是静态桌面（P 帧极小）测出来的。换成真实运动画面后，
+软件解码明显变慢，`rd bench-enc2` 实测：
+
+| 分辨率 | 编码（NVENC） | 软件解码（openh264） | 软件解码的帧率上限 |
+| --- | --- | --- | --- |
+| 1080p | 4.2 ms | 8.1 ms | 124 fps |
+| 1440p | 6.9 ms | 16.8 ms | 59 fps |
+| 4K | 15.9 ms | 29.2 ms | 34 fps |
+
+编码耗时可换算成帧率上限：1080p 约 237 fps、1440p 约 145 fps、4K 约 63 fps（RTX 2070）。
+**4K 必须上硬件解码**，否则解码端先成为瓶颈。
+
 启动到首帧约 0.45 秒。编码延迟 3.9 ms（p95 4.3）由硬件决定。
+
+## 已知限制
+
+| 限制 | 原因 |
+| --- | --- |
+| 跨公网只能用命令行打洞 | 界面还没接（issue #33 依赖 #11） |
+| 4K 无法实用 | 软件解码 29 ms/帧，需硬件解码（issue #6） |
+| 4K144 做不到 | 编码 15.9 ms/帧，需要 6.9 ms；硬件规格所限 |
+| 音频码率 1.5 Mbps | 裸 PCM 未压缩，Opus 待做（issue #4） |
+| 无安装程序 | 目前是单个 exe，安装包待做 |
+| 未签名 | 没有代码签名证书，SmartScreen 会提示 |
 
 ## 许可
 
