@@ -16,6 +16,7 @@
 //! ```
 
 pub mod stun;
+pub mod netdiag;
 pub mod lan;
 pub mod rendezvous;
 

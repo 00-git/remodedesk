@@ -167,6 +167,7 @@ B: rd send 223.y.y.y:PORT
 | `rd devices` | 查看连接过的设备 |
 | `rd trust` | 查看与管理已授权设备 |
 | `rd punch <端口> [对端地址]` | NAT 打洞 |
+| `rd netdiag [--json]` | 网络诊断：公网映射 / NAT 类型 / CGNAT / IPv6 |
 | `rd crypto` | 握手与加密自检 |
 | `rd audio-test` | 系统声音采集测试 |
 | `rd uitest` | 视频子窗口嵌入自检 |

@@ -151,6 +151,16 @@ fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::SUCCESS
         }
+        "netdiag" => {
+            // 诊断：公网映射 / NAT 行为 / CGNAT / IPv6 出站
+            let r = rd_net::netdiag::diag();
+            if std::env::args().any(|a| a == "--json") {
+                println!("{}", rd_net::netdiag::to_json(&r));
+            } else {
+                print!("{}", rd_net::netdiag::render(&r));
+            }
+            std::process::ExitCode::SUCCESS
+        }
         "punch" => {
             let port: u16 = std::env::args()
                 .nth(2)
